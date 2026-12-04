@@ -9,9 +9,10 @@ Use HTTPS and `Authorization: Bearer <credential>` on SDK routes. The team token
 | Method and path | Authorization | Success |
 | --- | --- | --- |
 | `GET /healthz` | Public | `200` with `{ "status": "ok" }` when the migrated database is reachable |
-| `POST /v1/connect-sessions` | Team enrollment token | `201` with `sessionId`, `sessionCredential`, `authorizationUrl` and `expiresAt`. Empty request body |
+| `POST /v1/connect-sessions` | Team enrollment token | `201` with `sessionId`, `sessionCredential`, `authorizationUrl` and `expiresAt`. Send `{"features":[]}` for base consent, or select `freebusy` and/or `rooms`. The response echoes explicit selections in `requestedFeatures`. An omitted selection keeps the legacy request for both features. |
+| `POST /v1/connections/{connectionId}/authorize-features` | Bound consumer grant | `201` with the same session fields, including `requestedFeatures`. Supply at least one optional feature. The Google account and primary calendar must match the current connection. Poll the session as usual. |
 | `GET /v1/connect-sessions/{sessionId}` | Matching session credential | `200` with `status` of `pending`, `connected` or `failed`, and `oauth` progress. A connected session includes `connectionId` |
-| `POST /v1/connect-sessions/{sessionId}/consumer` | Matching session credential | `201` with `connectionId`, `consumerId` and `credential`. Empty request body. Only one redemption per completed session |
+| `POST /v1/connect-sessions/{sessionId}/consumer` | Matching session credential | `201` with `connectionId`, `consumerId` and `credential`. Empty request body. Only one redemption per completed pairing session. Feature upgrades use the existing consumer. |
 | `GET /v1/google/oauth/callback` | One-time OAuth state and PKCE | `200` browser confirmation after linking. An expired or consumed state is rejected |
 | `POST /v1/google/webhook` | Google channel headers | `204` for well-formed notifications, including duplicates and unmatched channels |
 | `GET /v1/connections/{connectionId}` | Bound consumer grant | `200` with `connectionId`, `status`, `watchedCalendars`, `lastSyncAt`, `lastWebhookAt`, `watchExpiresAt`, `capabilities` and `onboarding` |
@@ -77,7 +78,7 @@ For operations involving guests, `notifyGuests: true` requests Google's `sendUpd
 
 ### Rooms and free/busy
 
-Both operations need a Google permission beyond the base connection. The consent screen lets the user grant each permission separately, and the connection records what was granted. Without the permission, the operation returns `INSUFFICIENT_SCOPE` and lists the missing OAuth scope in `error.missingScopes`. Reconnect the same Google account with the permission to enable it; the connection ID and consumers are preserved.
+Both operations need a Google permission beyond the base connection. Select features when connecting or request them later on the active connection. The consent screen lets the user grant each permission separately, and the connection records what was granted. Without the permission, the operation returns `INSUFFICIENT_SCOPE` and lists the missing Google scope in `error.missingScopes`. The connection status reports the features available to all its consumers.
 
 | Operation | Capability | Google OAuth scope |
 | --- | --- | --- |
@@ -133,6 +134,8 @@ Errors use `{ "error": { "code": "...", "message": "..." }, "requestId": "..." }
 | Operation | Node.js | Python |
 | --- | --- | --- |
 | Connect and pair | `await CalendarClient.connect(options)` | `await CalendarClient.connect(...)` |
+| Check available optional features | `await client.getFeatures()` | `await client.get_features()` |
+| Add optional permissions | `await client.authorizeFeatures(["rooms"])` | `await client.authorize_features(["rooms"])` |
 | Attach to a stored grant | `new CalendarClient(options)` | `CalendarClient(...)` |
 | Subscribe | `client.on(type, handler)` returns an unsubscribe function | Same or `@client.on(type)` |
 | Run the listener | `await client.start()`, `await client.stop()` | Same or `async with client` |
@@ -147,6 +150,8 @@ Errors use `{ "error": { "code": "...", "message": "..." }, "requestId": "..." }
 | Query free/busy | `await client.freebusy.query({ timeMin, timeMax, calendars })` | `await client.freebusy.query(time_min=..., time_max=..., calendars=[...])` |
 
 `connect()` takes an HTTPS origin and a shared enrollment `token`. An optional browser callback supports headless consent. The default uses the system browser on macOS and Linux in Node.js, and Python's `webbrowser` module in Python. The optional `saveGrant` or `save_grant` callback can save the returned grant to an approved secret store. Construct a client with that grant's connection ID, consumer ID and credential supplier to resume in a new process.
+
+SDK v0.5 defaults `features` to an empty list. A new authorization requires a service with migration 014. The SDK raises `SELECTIVE_OAUTH_UNSUPPORTED` before opening the browser if an older service does not recognize the selection. The feature authorization methods return the features available after consent, which can be a subset of the requested features. They preserve the connection, consumer credentials and delivery checkpoints.
 
 `start()` waits for the SSE `ready` frame. `stop()` closes the stream and drains the current item up to the configured deadline. Queries and writes remain callable with the listener stopped. Errors are typed `CalendarError` instances with `code`, optional HTTP status, request ID, retry hint and, for `INSUFFICIENT_SCOPE`, `missingScopes` in Node.js or `missing_scopes` in Python. Python exposes attributes and changed-field names in snake_case. Event types, response values and error codes are shared across languages.
 

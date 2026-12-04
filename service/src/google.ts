@@ -259,12 +259,14 @@ export class Google {
 
   private get redirectUri() { return this.config.baseUrl + callbackPath; }
 
-  authorization(state: string, verifier: string) {
+  authorization(state: string, verifier: string, features: readonly Feature[], incremental = false) {
     const url = new URL(this.endpoints.auth);
     url.search = new URLSearchParams({
       client_id: this.config.googleClientId, redirect_uri: this.redirectUri, response_type: "code",
-      scope: ["openid", ...scopes].join(" "), access_type: "offline", prompt: "select_account consent", state,
+      scope: ["openid", ...requiredScopes, ...features.map(feature => optionalScopes[feature])].join(" "),
+      access_type: "offline", prompt: "select_account consent", state,
       code_challenge: digest(verifier), code_challenge_method: "S256",
+      ...(incremental ? { include_granted_scopes: "true" } : {}),
     }).toString();
     return url.href;
   }
@@ -301,7 +303,7 @@ export class Google {
         typeof result.expires_in !== "number" || !Number.isFinite(result.expires_in) || result.expires_in <= 0) {
       throw malformed();
     }
-    const granted = typeof result.scope === "string" ? result.scope.split(" ") : scopes;
+    const granted = typeof result.scope === "string" ? result.scope.split(" ") : requiredScopes;
     if (!requiredScopes.every(scope => granted.includes(scope))) {
       throw new GoogleError(403, "insufficient_scope");
     }

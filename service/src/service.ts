@@ -23,12 +23,18 @@ const pendingWatchMs = watchTtl * 1000;
 type Session = {
   id: string; status: string; connection_id: string | null; enrollment_revision: string;
   callback_started_at: Date | null; callback_completed_at: Date | null;
+  requested_features: Feature[] | null; upgrade_consumer_id: string | null;
 };
 type Consumer = { checkpoint: string };
 type CreateRequest = { event_id: string; request_digest: string; confirmed: boolean };
 
 function elapsed(start: Date | null, finish: Date | null) {
   return start && finish ? Math.max(0, finish.getTime() - start.getTime()) : null;
+}
+
+function newConsentSession() {
+  return { sessionId: randomUUID(), state: nonce(), sessionCredential: nonce(),
+    expiresAt: new Date(Date.now() + sessionLifetimeMs) };
 }
 
 function onboarding(connection: Connection, watchExpiresAt: Date | null) {
@@ -110,18 +116,34 @@ export class CalendarService {
       ...code };
   }
 
-  async connect(token: string) {
-    const id = randomUUID();
-    const state = nonce();
-    const sessionCredential = nonce();
-    const expiresAt = new Date(Date.now() + sessionLifetimeMs);
+  async connect(token: string, requested?: Feature[]) {
+    const { sessionId, state, sessionCredential, expiresAt } = newConsentSession();
     const { rowCount } = await this.pool.query(
-      `INSERT INTO connect_sessions (id,state_digest,status,expires_at,credential_digest,enrollment_revision)
-       SELECT $1,$2,'pending',$3,$4,revision FROM enrollment_code WHERE singleton AND credential_digest=$5`,
-      [id, digest(state), expiresAt, digest(sessionCredential), digest(token)]);
+      `INSERT INTO connect_sessions (id,state_digest,status,expires_at,credential_digest,enrollment_revision,requested_features)
+       SELECT $1,$2,'pending',$3,$4,revision,$6 FROM enrollment_code WHERE singleton AND credential_digest=$5`,
+      [sessionId, digest(state), expiresAt, digest(sessionCredential), digest(token), requested ?? null]);
     if (!rowCount) throw new ApiError("AUTH_REQUIRED");
-    return { sessionId: id, sessionCredential,
-      authorizationUrl: this.google.authorization(state, this.security.sign("pkce", state)), expiresAt };
+    return { sessionId, sessionCredential,
+      authorizationUrl: this.google.authorization(state, this.security.sign("pkce", state),
+        requested ?? features.map(([feature]) => feature)), expiresAt,
+      ...(requested ? { requestedFeatures: requested } : {}) };
+  }
+
+  async authorizeFeatures(bearer: string, id: string, requested: Feature[]) {
+    const consumer = await this.grant(bearer, id);
+    const connection = await this.connection(id);
+    this.active(connection);
+    const selected = features.filter(([feature, scope]) =>
+      requested.includes(feature) || connection.granted_scopes.includes(scope)).map(([feature]) => feature);
+    const { sessionId, state, sessionCredential, expiresAt } = newConsentSession();
+    const { rowCount } = await this.pool.query(
+      `INSERT INTO connect_sessions (id,state_digest,status,expires_at,credential_digest,enrollment_revision,
+       requested_features,upgrade_consumer_id)
+       SELECT $1,$2,'pending',$3,$4,revision,$5,$6 FROM enrollment_code WHERE singleton`,
+      [sessionId, digest(state), expiresAt, digest(sessionCredential), requested, consumer]);
+    if (!rowCount) throw new ApiError("AUTH_REQUIRED");
+    return { sessionId, sessionCredential, requestedFeatures: requested, expiresAt,
+      authorizationUrl: this.google.authorization(state, this.security.sign("pkce", state), selected, true) };
   }
 
   async consent(credential: string, id: string) {
@@ -190,8 +212,8 @@ export class CalendarService {
         }
         const { rows: [existing] } = await db.query<{ id: string }>(
           "SELECT id FROM connections WHERE owner_id=$1 AND calendar_id=$2", [owner, calendar]);
+        if (session.upgrade_consumer_id && !existing) throw new ApiError("OAUTH_PRIMARY_MISMATCH");
         const id = existing?.id ?? randomUUID();
-        const encrypted = this.security.encrypt(id, refresh);
         let initialize = !existing;
         if (existing) {
           // This is the same lock that protects synchronization, RSVP and disconnect.
@@ -203,16 +225,26 @@ export class CalendarService {
             if (Date.now() >= deadline) throw new ApiError("CONNECTION_BUSY");
             await delay(75);
           }
-          const { rows: [current] } = await db.query<{ status: Connection["status"] }>(
-            "SELECT status FROM connections WHERE id=$1", [id]);
-          initialize = current?.status === "disconnected";
-          await db.query(
-            `UPDATE connections SET status='active',refresh_ciphertext=$2,granted_scopes=$3,revision=revision+1,
-             sync_retry_at=now(),watch_retry_at=now() WHERE id=$1`, [id, encrypted, scopes]);
+          const current = await this.connection(id, db);
+          if (session.upgrade_consumer_id) {
+            const { rowCount } = await db.query(
+              "SELECT 1 FROM consumers WHERE id=$1 AND connection_id=$2 AND NOT revoked", [session.upgrade_consumer_id, id]);
+            if (!rowCount) throw new ApiError("OAUTH_PRIMARY_MISMATCH");
+            this.active(current);
+          }
+          initialize = current.status === "disconnected";
+          const losesScope = current.status === "active" && current.granted_scopes.some(scope => !scopes.includes(scope));
+          if (losesScope && session.upgrade_consumer_id) throw new ApiError("OAUTH_SCOPE_MISSING");
+          // A narrow pairing can reuse an active connection without replacing its broader grant.
+          if (!losesScope || session.requested_features === null) {
+            await db.query(
+              `UPDATE connections SET status='active',refresh_ciphertext=$2,granted_scopes=$3,revision=revision+1,
+               sync_retry_at=now(),watch_retry_at=now() WHERE id=$1`, [id, this.security.encrypt(id, refresh), scopes]);
+          }
         } else {
           await db.query(
             `INSERT INTO connections (id,owner_id,calendar_id,refresh_ciphertext,granted_scopes,status)
-             VALUES ($1,$2,$3,$4,$5,'active')`, [id, owner, calendar, encrypted, scopes]);
+             VALUES ($1,$2,$3,$4,$5,'active')`, [id, owner, calendar, this.security.encrypt(id, refresh), scopes]);
         }
         const { rows: [finished] } = await db.query<Session>(
           `UPDATE connect_sessions SET status='connected',connection_id=$2,callback_completed_at=clock_timestamp()
@@ -250,10 +282,11 @@ export class CalendarService {
   }
 
   private async grant(bearer: string, connection: string, consumer?: string, db: Pool | PoolClient = this.pool) {
-    const { rowCount } = await db.query(
-      `SELECT 1 FROM consumers WHERE connection_id=$1 AND grant_digest=$2 AND NOT revoked
+    const { rows: [grant] } = await db.query<{ id: string }>(
+      `SELECT id FROM consumers WHERE connection_id=$1 AND grant_digest=$2 AND NOT revoked
        AND ($3::uuid IS NULL OR id=$3)`, [connection, digest(bearer), consumer ?? null]);
-    if (!rowCount) throw new ApiError("AUTH_REQUIRED");
+    if (!grant) throw new ApiError("AUTH_REQUIRED");
+    return grant.id;
   }
 
   async status(bearer: string, id: string) {
@@ -330,7 +363,8 @@ export class CalendarService {
         const verifier = digest(sessionCredential);
         const { rows: [session] } = await db.query<{ connection_id: string }>(
           `SELECT connection_id FROM connect_sessions WHERE id=$1 AND credential_digest=$2 AND enrollment_revision=$3
-           AND status='connected' AND redeemed_at IS NULL AND expires_at>now()`, [sessionId, verifier, current?.revision ?? null]);
+           AND status='connected' AND upgrade_consumer_id IS NULL AND redeemed_at IS NULL AND expires_at>now()`,
+          [sessionId, verifier, current?.revision ?? null]);
         if (!session) throw new ApiError("NOT_FOUND");
         const id = session.connection_id;
         const { rows: [connection] } = await db.query<Connection>(

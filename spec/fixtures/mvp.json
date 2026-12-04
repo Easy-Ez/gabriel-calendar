@@ -270,9 +270,13 @@
       "method": "POST",
       "path": "/v1/connect-sessions",
       "status": 201,
+      "body": {
+        "features": []
+      },
       "payload": {
         "sessionId": "10000000-0000-4000-8000-000000000003",
-        "authorizationUrl": "https://consent.example.invalid/authorize"
+        "authorizationUrl": "https://consent.example.invalid/authorize",
+        "requestedFeatures": []
       },
       "auth": "enrollment",
       "issueSession": true
@@ -606,6 +610,42 @@
       "NETWORK_ERROR",
       250
     ]
+  ],
+  "featureAuthorizationSteps": [
+    {
+      "method": "POST",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/authorize-features",
+      "body": {
+        "features": ["rooms", "freebusy"]
+      },
+      "status": 201,
+      "auth": "grant",
+      "issueSession": true,
+      "payload": {
+        "sessionId": "10000000-0000-4000-8000-000000000003",
+        "authorizationUrl": "https://consent.example.invalid/authorize",
+        "requestedFeatures": ["rooms", "freebusy"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/v1/connect-sessions/10000000-0000-4000-8000-000000000003",
+      "auth": "session",
+      "status": 200,
+      "payload": {
+        "status": "connected",
+        "connectionId": "10000000-0000-4000-8000-000000000001"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001",
+      "status": 200,
+      "payload": {
+        "connectionId": "10000000-0000-4000-8000-000000000001",
+        "capabilities": ["events.read", "freebusy.read"]
+      }
+    }
   ],
   "drainSteps": [
     {

@@ -98,6 +98,26 @@ def harness(test, steps):
 
 
 class Conformance(unittest.IsolatedAsyncioTestCase):
+    async def test_feature_authorization(self):
+        with harness(self, FIXTURE["featureAuthorizationSteps"]) as (base, _, grant):
+            client = CalendarClient(base_url=base, connection_id=FIXTURE["connectionId"],
+                                    consumer_id=FIXTURE["consumerId"], get_credential=lambda: grant)
+            with self.assertRaisesRegex(CalendarError, "INVALID_ARGUMENT"):
+                await client.authorize_features(["rooms", "rooms"])
+            self.assertEqual(await client.authorize_features(
+                ["rooms", "freebusy"],
+                open_browser=lambda url: self.assertEqual(url, "https://consent.example.invalid/authorize"),
+            ), ["freebusy"])
+            self.assertEqual(client.consumer_id, FIXTURE["consumerId"])
+
+    async def test_old_server_cannot_silently_request_extra_scopes(self):
+        step = FIXTURE["steps"][0]
+        payload = {key: value for key, value in step["payload"].items() if key != "requestedFeatures"}
+        with harness(self, [{**step, "payload": payload}]) as (base, token, _):
+            with self.assertRaisesRegex(CalendarError, "SELECTIVE_OAUTH_UNSUPPORTED"):
+                await CalendarClient.connect(base_url=base, token=token,
+                                             open_browser=lambda _: self.fail("OAuth was opened"))
+
     def test_decode(self):
         for raw in FIXTURE["notifications"].values():
             event = decode_notification(raw, FIXTURE["connectionId"])

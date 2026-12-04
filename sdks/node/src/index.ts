@@ -24,12 +24,16 @@ export interface ClientOptions {
   getCredential: Credential;
 }
 export interface Grant { connectionId: string; consumerId: string; credential: string }
-export interface ConnectOptions {
+export type CalendarFeature = "freebusy" | "rooms";
+export interface ConsentOptions {
+  openBrowser?: (url: string) => void | Promise<void>;
+  signal?: AbortSignal;
+}
+export interface ConnectOptions extends ConsentOptions {
   baseUrl: string;
   token: string;
-  openBrowser?: (url: string) => void | Promise<void>;
+  features?: readonly CalendarFeature[];
   saveGrant?: (grant: Grant) => void | Promise<void>;
-  signal?: AbortSignal;
 }
 export interface InvitationQuery { calendarId?: string; pageCursor?: string; limit?: number }
 export interface InvitationPage { events: CalendarEvent[]; nextPageCursor?: string }
@@ -204,6 +208,44 @@ interface Run {
   done?: Promise<void>;
 }
 
+const calendarFeatures = ["freebusy", "rooms"] as const;
+
+function validateFeatures(features: readonly CalendarFeature[]) {
+  requireValid(Array.isArray(features) && features.length <= calendarFeatures.length &&
+    new Set(features).size === features.length && [...features].every(feature => calendarFeatures.includes(feature)),
+    "INVALID_ARGUMENT");
+  return [...features];
+}
+
+function consentSignal(signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(15 * 60_000);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function awaitConsent(base: string, endpoint: string, getCredential: Credential, features: CalendarFeature[],
+  openBrowser: ConsentOptions["openBrowser"], signal: AbortSignal) {
+  const session = object(await request(base, endpoint, getCredential, { method: "POST", body: { features }, signal }));
+  if (!Array.isArray(session.requestedFeatures)) throw new CalendarError("SELECTIVE_OAUTH_UNSUPPORTED");
+  const accepted = session.requestedFeatures;
+  requireValid(accepted.length === features.length && features.every((feature, index) => accepted[index] === feature) &&
+    matches(session.sessionId, uuid) && matches(session.sessionCredential, credentialPattern) &&
+    typeof session.authorizationUrl === "string");
+  const credential = session.sessionCredential;
+  const path = `/v1/connect-sessions/${session.sessionId}`;
+  await (openBrowser ?? openDefault)(validatedUrl(session.authorizationUrl).href);
+  while (!signal.aborted) {
+    const result = object(await request(base, path, () => credential, { signal }));
+    if (result.status === "failed") throw new CalendarError("CONSENT_FAILED");
+    if (result.status === "connected") {
+      requireValid(matches(result.connectionId, uuid));
+      return { connectionId: result.connectionId, path, credential };
+    }
+    requireValid(result.status === "pending");
+    await delay(1000, undefined, { signal }).catch(() => {});
+  }
+  throw new CalendarError("CONSENT_EXPIRED");
+}
+
 export class CalendarClient {
   readonly connectionId: string;
   readonly consumerId: string;
@@ -267,31 +309,32 @@ export class CalendarClient {
   static async connect(options: ConnectOptions): Promise<CalendarClient> {
     const base = validatedUrl(options.baseUrl, true).origin;
     requireValid(matches(options.token, credentialPattern), "INVALID_ARGUMENT");
-    const timeout = AbortSignal.timeout(15 * 60_000);
-    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-    const session = object(await request(base, "/v1/connect-sessions", () => options.token, { method: "POST", signal }));
-    requireValid(matches(session.sessionId, uuid) && matches(session.sessionCredential, credentialPattern) &&
-      typeof session.authorizationUrl === "string");
-    const credential = session.sessionCredential;
-    const path = `/v1/connect-sessions/${session.sessionId}`;
-    await (options.openBrowser ?? openDefault)(validatedUrl(session.authorizationUrl).href);
-    while (!signal.aborted) {
-      const result = object(await request(base, path, () => credential, { signal }));
-      if (result.status === "failed") throw new CalendarError("CONSENT_FAILED");
-      if (result.status === "connected") {
-        requireValid(matches(result.connectionId, uuid));
-        const id = result.connectionId;
-        const grant = object(await request(base, `${path}/consumer`, () => credential, { method: "POST", signal }));
-        requireValid(grant.connectionId === id && matches(grant.consumerId, uuid) && matches(grant.credential, credentialPattern));
-        const consumerCredential = grant.credential;
-        await options.saveGrant?.({ connectionId: id, consumerId: grant.consumerId, credential: consumerCredential });
-        return new CalendarClient({ baseUrl: base, connectionId: id, consumerId: grant.consumerId,
-          getCredential: () => consumerCredential });
-      }
-      requireValid(result.status === "pending");
-      await delay(1000, undefined, { signal }).catch(() => {});
-    }
-    throw new CalendarError("CONSENT_EXPIRED");
+    const signal = consentSignal(options.signal);
+    const { connectionId, path, credential } = await awaitConsent(base, "/v1/connect-sessions", () => options.token,
+      validateFeatures(options.features === undefined ? [] : options.features), options.openBrowser, signal);
+    const grant = object(await request(base, `${path}/consumer`, () => credential, { method: "POST", signal }));
+    requireValid(grant.connectionId === connectionId && matches(grant.consumerId, uuid) && matches(grant.credential, credentialPattern));
+    const consumerCredential = grant.credential;
+    await options.saveGrant?.({ connectionId, consumerId: grant.consumerId, credential: consumerCredential });
+    return new CalendarClient({ baseUrl: base, connectionId, consumerId: grant.consumerId,
+      getCredential: () => consumerCredential });
+  }
+
+  async getFeatures(): Promise<CalendarFeature[]> {
+    const status = object(await request(this.base, this.path, this.credential));
+    const capabilities = status.capabilities;
+    requireValid(status.connectionId === this.connectionId && Array.isArray(capabilities) &&
+      capabilities.every(value => typeof value === "string"));
+    return calendarFeatures.filter(feature => capabilities.includes(`${feature}.read`));
+  }
+
+  async authorizeFeatures(features: readonly CalendarFeature[], options: ConsentOptions = {}): Promise<CalendarFeature[]> {
+    const requested = validateFeatures(features);
+    requireValid(requested.length > 0, "INVALID_ARGUMENT");
+    const { connectionId } = await awaitConsent(this.base, `${this.path}/authorize-features`, this.credential,
+      requested, options.openBrowser, consentSignal(options.signal));
+    requireValid(connectionId === this.connectionId);
+    return this.getFeatures();
   }
 
   on<T extends keyof CalendarEvents>(type: T, handler: Handler<CalendarEvents[T]>): () => void {
