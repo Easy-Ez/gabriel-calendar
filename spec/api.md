@@ -1,6 +1,6 @@
 # SDK and HTTP API
 
-One deployment serves one Google project and watches the primary calendar of each connected Google account. On OAuth consent, a **connection** binds the verified Google subject to its owned primary calendar. A **consumer** has an independent delivery checkpoint and scoped bearer credential.
+One deployment serves one Google project and watches the primary calendar of each connected Google account. On OAuth consent, a **connection** binds the verified Google subject to its owned primary calendar. A **consumer** has an independent delivery checkpoint and scoped bearer credential. A connection can also read its Google Workspace room directory and query free/busy times when the account granted those permissions.
 
 ## HTTP endpoints
 
@@ -23,8 +23,11 @@ Use HTTPS and `Authorization: Bearer <credential>` on SDK routes. The team token
 | `PATCH /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}` | Bound consumer grant | `200` with the updated Google event snapshot and its new version |
 | `POST /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}/cancel` | Bound consumer grant | `200` with the event reference and `status: "cancelled"` after Google confirms deletion |
 | `PUT /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}/rsvp` | Bound consumer grant | `200` with Google's confirmed event snapshot. The JSON body contains only `status`, one of `accepted`, `tentative` or `declined`. Send the canonical calendar ID and optionally pass the event's `version` as `If-Match` |
+| `GET /v1/connections/{connectionId}/rooms` | Bound consumer grant | `200` with `rooms`, the complete room directory of the account's Google Workspace organization |
+| `GET /v1/connections/{connectionId}/buildings` | Bound consumer grant | `200` with `buildings` from the same directory |
+| `POST /v1/connections/{connectionId}/freebusy` | Bound consumer grant | `200` with the busy periods of the requested calendars. The JSON body contains `timeMin`, `timeMax` and `calendars` |
 
-Connection states are `active`, `auth_required` and `disconnected`. The timing fields are nullable RFC 3339 timestamps. For an active connection, `capabilities` reports `events.read`, `events.rsvp`, `events.create`, `events.update` and `events.cancel`. When the initial baseline is pending, listing invitations, creating, updating and cancelling events return `SYNC_PENDING`. Reauthorization with the same Google subject and calendar preserves the connection ID and any unrevoked consumer. An active or authorization-required connection reserves its calendar to its linked subject. A new consumer starts at the beginning of the retained notification window.
+Connection states are `active`, `auth_required` and `disconnected`. The timing fields are nullable RFC 3339 timestamps. For an active connection, `capabilities` reports `events.read`, `events.rsvp`, `events.create`, `events.update` and `events.cancel`, plus `freebusy.read` and `rooms.read` when the account granted the matching Google permission. When the initial baseline is pending, listing invitations, creating, updating and cancelling events return `SYNC_PENDING`. Reauthorization with the same Google subject and calendar preserves the connection ID and any unrevoked consumer. An active or authorization-required connection reserves its calendar to its linked subject. A new consumer starts at the beginning of the retained notification window.
 
 ### Administration
 
@@ -58,7 +61,7 @@ Durations are nonnegative integer milliseconds or `null` when unavailable. In pa
 
 Successful create, update and cancel responses can include `X-Gabriel-Google-Confirmed-At`, the service clock in Unix milliseconds when the direct Google write response was received and decoded. A create confirmed by retrieving an already-existing event has no timing header. The response body remains the event snapshot.
 
-Send a nonblank `title` of up to 512 UTF-16 code units, `start` and `end` as RFC 3339 date-times with an explicit offset and up to millisecond precision, and optionally `showAs` (`busy` by default, or `free`). The end must be after the start. This operation creates a single timed event without reminders. It accepts an optional `guests` array of up to 12 distinct ASCII email addresses. A nonempty array requires a boolean `notifyGuests`.
+Send a nonblank `title` of up to 512 UTF-16 code units, `start` and `end` as RFC 3339 date-times with an explicit offset and up to millisecond precision, and optionally `showAs` (`busy` by default, or `free`). The end must be after the start. This operation creates a single timed event without reminders. It accepts an optional `guests` array of up to 12 distinct ASCII email addresses. A nonempty array requires a boolean `notifyGuests`. It also accepts an optional `rooms` array of up to 4 distinct room emails ending in `@resource.calendar.google.com`, such as those returned by the room directory. Rooms join the event as resource attendees and need no `notifyGuests`. Google decides whether each room accepts the booking; query the room's free/busy beforehand and afterwards to confirm it.
 
 Send an `Idempotency-Key` header with 1–128 ASCII letters, digits, underscores or hyphens. Use a fresh key for each intended event and reuse that key and input after a timeout or `OUTCOME_UNKNOWN`. The key is scoped to the connection across its consumers and calendar aliases. Changed input for a used key returns `IDEMPOTENCY_CONFLICT`. A successful retry returns the same Google event reference and its current snapshot. A previously confirmed event that Google reports as removed returns `NOT_FOUND`.
 
@@ -66,9 +69,33 @@ Send an `Idempotency-Key` header with 1–128 ASCII letters, digits, underscores
 
 Use the canonical reference and current `version` from a Google-confirmed snapshot, such as a create response or a notification. Send the version as `If-Match`. A stale version returns `VERSION_CONFLICT`; an event that Google reports as removed returns `NOT_FOUND`. An uncertain provider write returns `OUTCOME_UNKNOWN`. Check the latest observed state before sending another write.
 
-Update accepts a new `title`, a pair of `start` and `end`, or both. These fields follow the same validation as creation. Both operations require a primary-calendar timed single event organized by the linked account. For an event with guests, both operations require a boolean `notifyGuests` in the body. For an event without guests, the cancel body can be empty JSON `{}`. Update preserves the guest list.
+Update accepts a new `title`, a pair of `start` and `end`, or both. These fields follow the same validation as creation. Both operations require a primary-calendar timed single event organized by the linked account. For an event with guests, both operations require a boolean `notifyGuests` in the body. Rooms do not count as guests. For an event without guests, the cancel body can be empty JSON `{}`. Update preserves the guest and room list.
 
 For operations involving guests, `notifyGuests: true` requests Google's `sendUpdates=all`; `false` requests `sendUpdates=none`. The latter can affect propagation to guest calendars. Google controls email delivery and whether an invitation appears in a guest's calendar. [Google event insertion](https://developers.google.com/workspace/calendar/api/v3/reference/events/insert) · [Guest calendar settings](https://developers.google.com/workspace/calendar/api/concepts/inviting-attendees-to-events)
+
+### Rooms and free/busy
+
+Both operations need a Google permission beyond the base connection. The consent screen lets the user grant each permission separately, and the connection records what was granted. Without the permission, the operation returns `INSUFFICIENT_SCOPE` and lists the missing OAuth scope in `error.missingScopes`. Reconnect the same Google account with the permission to enable it; the connection ID and consumers are preserved.
+
+| Operation | Capability | Google OAuth scope |
+| --- | --- | --- |
+| Rooms and buildings | `rooms.read` | `https://www.googleapis.com/auth/admin.directory.resource.calendar.readonly` |
+| Free/busy | `freebusy.read` | `https://www.googleapis.com/auth/calendar.freebusy` |
+
+Each room contains `email` and `name`, `features` (feature names, possibly empty), and when the directory sets them `buildingId`, `floorName`, `capacity`, `resourceType` and `category` (for example `CONFERENCE_ROOM`). Each building contains `id`, `name` and `floorNames`. The directory belongs to the account's Google Workspace organization and is read only. Accounts outside a Workspace organization, or whose organization hides the directory, get `FORBIDDEN`.
+
+A free/busy request sends `timeMin` and `timeMax` with the same date-time rules as event creation, where `timeMax` follows `timeMin`, and `calendars`, 1–50 distinct calendar IDs: `primary`, coworkers' email addresses or room emails. The response echoes `timeMin` and `timeMax` in UTC. Its `calendars` object maps each calendar ID Google reports to `busy`, a list of `{ start, end }` periods, and, when Google could not read that calendar, Google's `errors` list of `{ domain, reason }`, such as reason `notFound`. Google returns only busy periods, never event details. [Google freeBusy](https://developers.google.com/workspace/calendar/api/v3/reference/freebusy/query) · [Directory calendar resources](https://developers.google.com/workspace/admin/directory/reference/rest/v1/resources.calendars/list)
+
+```json
+{
+  "error": {
+    "code": "INSUFFICIENT_SCOPE",
+    "message": "The connection was not granted a Google permission this operation needs",
+    "missingScopes": ["https://www.googleapis.com/auth/calendar.freebusy"]
+  },
+  "requestId": "10000000-0000-4000-8000-000000000004"
+}
+```
 
 ### SSE delivery
 
@@ -84,13 +111,13 @@ An `EventRef` contains the canonical `calendarId` and `eventId`. An event contai
 
 The [notification schema](schema/notification.schema.json) defines the envelope. Calendar notifications have a reference and event snapshot. A cancellation snapshot can be a tombstone. A provider synchronization gap has a reason and no event reference. Use the stable `notificationId` to deduplicate side effects and the consumer-scoped `cursor` to acknowledge delivery.
 
-Errors use `{ "error": { "code": "...", "message": "..." }, "requestId": "..." }`. A retry hint is expressed as seconds in `Retry-After` when available.
+Errors use `{ "error": { "code": "...", "message": "..." }, "requestId": "..." }`. `INSUFFICIENT_SCOPE` adds `error.missingScopes`. A retry hint is expressed as seconds in `Retry-After` when available.
 
 | HTTP | Codes |
 | --- | --- |
 | 400 | `INVALID_ARGUMENT` |
 | 401 | `AUTH_REQUIRED` |
-| 403 | `FORBIDDEN`, `OAUTH_CONSENT_DENIED`, `OAUTH_SCOPE_MISSING`, `OAUTH_OFFLINE_GRANT_MISSING`, `OAUTH_PRIMARY_UNAVAILABLE`, `OAUTH_PRIMARY_MISMATCH`, `OAUTH_PRIMARY_IN_USE`, `OAUTH_GOOGLE_DENIED` |
+| 403 | `FORBIDDEN`, `INSUFFICIENT_SCOPE`, `OAUTH_CONSENT_DENIED`, `OAUTH_SCOPE_MISSING`, `OAUTH_OFFLINE_GRANT_MISSING`, `OAUTH_PRIMARY_UNAVAILABLE`, `OAUTH_PRIMARY_MISMATCH`, `OAUTH_PRIMARY_IN_USE`, `OAUTH_GOOGLE_DENIED` |
 | 404 | `NOT_FOUND` |
 | 409 | `VERSION_CONFLICT`, `IDEMPOTENCY_CONFLICT`, `SYNC_PENDING`, `READER_BUSY`, `CONNECTION_BUSY` |
 | 410 | `CURSOR_EXPIRED` |
@@ -112,12 +139,17 @@ Errors use `{ "error": { "code": "...", "message": "..." }, "requestId": "..." }
 | Update an event | `await client.events.update(ref, { start, end }, { ifMatch })` | `await client.events.update(ref, start=start, end=end, if_match=version)` |
 | Cancel an event | `await client.events.cancel(ref, { ifMatch })` | `await client.events.cancel(ref, if_match=version)` |
 | Set RSVP | `await client.events.rsvp(ref, status, { ifMatch })` | `await client.events.rsvp(ref, status, if_match=...)` |
+| List rooms | `await client.rooms.list()` returns `Room[]` | `await client.rooms.list()` returns `list[Room]` |
+| List buildings | `await client.rooms.listBuildings()` returns `Building[]` | `await client.rooms.list_buildings()` returns `list[Building]` |
+| Query free/busy | `await client.freebusy.query({ timeMin, timeMax, calendars })` | `await client.freebusy.query(time_min=..., time_max=..., calendars=[...])` |
 
 `connect()` takes an HTTPS origin and a shared enrollment `token`. An optional browser callback supports headless consent. The default uses the system browser on macOS and Linux in Node.js, and Python's `webbrowser` module in Python. The optional `saveGrant` or `save_grant` callback can save the returned grant to an approved secret store. Construct a client with that grant's connection ID, consumer ID and credential supplier to resume in a new process.
 
-`start()` waits for the SSE `ready` frame. `stop()` closes the stream and drains the current item up to the configured deadline. Queries and writes remain callable with the listener stopped. Errors are typed `CalendarError` instances with `code`, optional HTTP status, request ID and retry hint. Python exposes attributes and changed-field names in snake_case. Event types, response values and error codes are shared across languages.
+`start()` waits for the SSE `ready` frame. `stop()` closes the stream and drains the current item up to the configured deadline. Queries and writes remain callable with the listener stopped. Errors are typed `CalendarError` instances with `code`, optional HTTP status, request ID, retry hint and, for `INSUFFICIENT_SCOPE`, `missingScopes` in Node.js or `missing_scopes` in Python. Python exposes attributes and changed-field names in snake_case. Event types, response values and error codes are shared across languages.
 
-For guest events, pass `guests` as part of the create input. Set `notifyGuests` in Node.js or `notify_guests` in Python to `true` or `false` for every create, update or cancel involving guests.
+For guest events, pass `guests` as part of the create input. Set `notifyGuests` in Node.js or `notify_guests` in Python to `true` or `false` for every create, update or cancel involving guests. To book a room, pass its email in `rooms`.
+
+Python returns frozen dataclasses with snake_case fields: `Room`, `Building`, and `FreeBusyResult` whose `calendars` maps each calendar ID to `CalendarBusy` with `busy` (`BusyPeriod` items) and `errors` (`FreeBusyError` items, empty when Google reports none).
 
 Calendar selection, calendar management, general event queries and editing the guest list of an existing event remain in the later design scope.
 

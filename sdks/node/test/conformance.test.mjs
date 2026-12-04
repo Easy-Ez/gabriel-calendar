@@ -151,3 +151,21 @@ test("stop drains the current handler and leaves the remaining frames unacknowle
   await drained;
   assert.equal(second, false);
 });
+
+test("rooms, free/busy, missing scopes and room bookings", { timeout: 3000 }, async t => {
+  const { connectionId, consumerId } = fixture;
+  const { baseUrl, grant } = await harness(t, fixture.featureSteps);
+  const client = new CalendarClient({ baseUrl, connectionId, consumerId, getCredential: () => grant });
+  assert.deepEqual(await client.rooms.list(), fixture.rooms);
+  assert.deepEqual(await client.rooms.listBuildings(), fixture.buildings);
+  await assert.rejects(client.freebusy.query({ ...fixture.freeBusyQuery, calendars: [] }), isError("INVALID_ARGUMENT"));
+  assert.deepEqual(await client.freebusy.query(fixture.freeBusyQuery), fixture.freeBusy);
+  await assert.rejects(client.freebusy.query(fixture.freeBusyQuery), error => {
+    assert(isError("INSUFFICIENT_SCOPE")(error));
+    assert.equal(error.status, 403);
+    assert.deepEqual(error.missingScopes, ["https://www.googleapis.com/auth/calendar.freebusy"]);
+    return true;
+  });
+  const booked = await client.events.create("primary", fixture.roomCreateInput, { idempotencyKey: fixture.roomCreateKey });
+  assert.equal(booked.ref.eventId, "syntheticroom");
+});

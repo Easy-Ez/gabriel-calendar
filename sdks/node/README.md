@@ -64,6 +64,8 @@ Register handlers and call `start()` as above. The SDK acknowledges notification
 | Reply to an invitation | `await client.events.rsvp(ref, status, { ifMatch })` |
 | Create an event | `await client.events.create("primary", input, { idempotencyKey, notifyGuests })` |
 | Update or cancel | `await client.events.update(ref, patch, { ifMatch, notifyGuests })` or `await client.events.cancel(ref, { ifMatch, notifyGuests })` |
+| List rooms and buildings | `await client.rooms.list()` and `await client.rooms.listBuildings()` |
+| Query free/busy | `await client.freebusy.query({ timeMin, timeMax, calendars })` |
 
 Register handlers for `invitation.received`, `event.created`, `event.updated`, `event.cancelled`, or `event.rsvp_changed`. RSVP accepts `accepted`, `tentative`, or `declined`. Use the `ref` and current `version` from the event snapshot when updating or cancelling.
 
@@ -77,6 +79,23 @@ await client.events.update(
   { start: "2030-01-03T15:00:00+08:00", end: "2030-01-03T15:30:00+08:00" },
   { ifMatch: event.version, notifyGuests: true },
 );
+```
+
+Rooms and free/busy need extra Google permissions that the user can decline on the consent screen. Without the permission the call throws `CalendarError` with code `INSUFFICIENT_SCOPE` and the scope to request in `missingScopes`; reconnect the same account to grant it.
+
+```js
+const rooms = (await client.rooms.list()).filter(room => room.floorName === "7" && (room.capacity ?? 0) >= 6);
+const { calendars } = await client.freebusy.query({
+  timeMin: "2030-01-03T14:00:00+08:00",
+  timeMax: "2030-01-03T18:00:00+08:00",
+  calendars: ["primary", "colleague@example.invalid", ...rooms.map(room => room.email)],
+});
+const free = rooms.find(room => calendars[room.email]?.busy.length === 0 && !calendars[room.email]?.errors);
+if (free) {
+  await client.events.create("primary", {
+    title: "Planning", start: "2030-01-03T15:00:00+08:00", end: "2030-01-03T15:30:00+08:00", rooms: [free.email],
+  }, { idempotencyKey: "planning-2030-01-03" });
+}
 ```
 
 [SDK method reference](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-surface) · [Client examples](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-examples) · [Service operator setup](https://github.com/Easy-Ez/gabriel-calendar/blob/main/docs/zh-CN/testing.md)

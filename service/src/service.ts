@@ -4,10 +4,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Pool, PoolClient } from "pg";
 import { ApiError, digest, locked, log, nonce, Security, transaction, uuid } from "./core.js";
 import type { Connection, Settings } from "./core.js";
-import { classify, Google, GoogleError, providerError, watchTtl } from "./google.js";
-import type { CalendarEvent, CreateEvent, GoogleWrite, Payload, Rsvp, UpdateEvent } from "./google.js";
+import { classify, Google, GoogleError, optionalScopes, providerError, watchTtl } from "./google.js";
+import type { CalendarEvent, CreateEvent, Feature, FreeBusyQuery, GoogleWrite, Payload, Rsvp, UpdateEvent } from "./google.js";
 
 const sessionLifetimeMs = 15 * 60_000;
+const features = Object.entries(optionalScopes) as [Feature, string][];
 const maxBatch = 25;
 const heartbeatMs = 12_000;
 const deliveryChannel = "gabriel_delivery";
@@ -148,7 +149,8 @@ export class CalendarService {
       const tokens = await this.google.exchange(code, this.security.sign("pkce", state));
       if (!tokens.refresh) throw new ApiError("OAUTH_OFFLINE_GRANT_MISSING");
       const [subject, calendar] = await Promise.all([this.google.subject(tokens.access), this.google.primary(tokens.access)]);
-      await this.bindPrimary(session, "google:" + this.security.sign("google-subject", subject), calendar, tokens.refresh);
+      await this.bindPrimary(session, "google:" + this.security.sign("google-subject", subject), calendar, tokens.refresh,
+        tokens.scopes);
     } catch (error) {
       await this.pool.query(
         "UPDATE connect_sessions SET status='failed',callback_completed_at=clock_timestamp() WHERE id=$1", [session.id]);
@@ -165,7 +167,7 @@ export class CalendarService {
     }
   }
 
-  private async bindPrimary(session: Session, owner: string, calendar: string, refresh: string) {
+  private async bindPrimary(session: Session, owner: string, calendar: string, refresh: string, scopes: string[]) {
     const db = await this.pool.connect();
     try {
       await transaction(db, async () => {
@@ -202,12 +204,12 @@ export class CalendarService {
             "SELECT status FROM connections WHERE id=$1", [id]);
           initialize = current?.status === "disconnected";
           await db.query(
-            `UPDATE connections SET status='active',refresh_ciphertext=$2,revision=revision+1,
-             sync_retry_at=now(),watch_retry_at=now() WHERE id=$1`, [id, encrypted]);
+            `UPDATE connections SET status='active',refresh_ciphertext=$2,granted_scopes=$3,revision=revision+1,
+             sync_retry_at=now(),watch_retry_at=now() WHERE id=$1`, [id, encrypted, scopes]);
         } else {
           await db.query(
-            `INSERT INTO connections (id,owner_id,calendar_id,refresh_ciphertext,status)
-             VALUES ($1,$2,$3,$4,'active')`, [id, owner, calendar, encrypted]);
+            `INSERT INTO connections (id,owner_id,calendar_id,refresh_ciphertext,granted_scopes,status)
+             VALUES ($1,$2,$3,$4,$5,'active')`, [id, owner, calendar, encrypted, scopes]);
         }
         const { rows: [finished] } = await db.query<Session>(
           `UPDATE connect_sessions SET status='connected',connection_id=$2,callback_completed_at=clock_timestamp()
@@ -267,8 +269,51 @@ export class CalendarService {
       watchExpiresAt,
       onboarding: onboarding(connection, watchExpiresAt),
       capabilities: connection.status === "active"
-        ? ["events.read", "events.rsvp", "events.create", "events.update", "events.cancel"] : [],
+        ? ["events.read", "events.rsvp", "events.create", "events.update", "events.cancel",
+          ...features.filter(([, scope]) => connection.granted_scopes.includes(scope)).map(([name]) => `${name}.read`)] : [],
     };
+  }
+
+  /** Reads Google data on request only. Neither the result nor its contents are stored or logged. */
+  private async featureRead<T>(bearer: string, id: string, feature: Feature, operation: string,
+    read: (access: string) => Promise<T>, count: (result: T) => number) {
+    await this.grant(bearer, id);
+    const connection = await this.connection(id);
+    this.active(connection);
+    const scope = optionalScopes[feature];
+    if (!connection.granted_scopes.includes(scope)) throw new ApiError("INSUFFICIENT_SCOPE", undefined, [scope]);
+    const started = Date.now();
+    try {
+      const result = await this.withAccess(this.pool, connection, read);
+      log({ operation, count: count(result), durationMs: Date.now() - started });
+      return result;
+    } catch (error) {
+      if (!(error instanceof GoogleError)) throw error;
+      if (error.status === 403 && (error.reason === "insufficientPermissions" || error.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
+        throw new ApiError("INSUFFICIENT_SCOPE", undefined, [scope]);
+      }
+      if (error.status === 400) throw new ApiError(feature === "rooms" ? "FORBIDDEN" : "INVALID_ARGUMENT");
+      if (feature === "rooms" && error.status === 404) throw new ApiError("FORBIDDEN");
+      throw providerError(error);
+    }
+  }
+
+  async rooms(bearer: string, id: string) {
+    const rooms = await this.featureRead(bearer, id, "rooms", "rooms.list", access => this.google.rooms(access),
+      result => result.length);
+    return { rooms };
+  }
+
+  async buildings(bearer: string, id: string) {
+    const buildings = await this.featureRead(bearer, id, "rooms", "buildings.list", access => this.google.buildings(access),
+      result => result.length);
+    return { buildings };
+  }
+
+  async freeBusy(bearer: string, id: string, query: FreeBusyQuery) {
+    const calendars = await this.featureRead(bearer, id, "freebusy", "freebusy.query",
+      access => this.google.freeBusy(access, query), result => Object.keys(result).length);
+    return { timeMin: query.timeMin, timeMax: query.timeMax, calendars };
   }
 
   async redeem(sessionCredential: string, sessionId: string) {
@@ -607,7 +652,7 @@ export class CalendarService {
     return Boolean(rowCount);
   }
 
-  private async accessFor(db: PoolClient, connection: Connection, saveRotation = true) {
+  private async accessFor(db: Pool | PoolClient, connection: Connection, saveRotation = true) {
     const { id, refresh_ciphertext: ciphertext } = connection;
     if (!ciphertext) throw new ApiError("AUTH_REQUIRED");
     const cached = this.access.get(id);
@@ -624,7 +669,7 @@ export class CalendarService {
     return token.access;
   }
 
-  private async withAccess<T>(db: PoolClient, connection: Connection, fn: (access: string) => Promise<T>) {
+  private async withAccess<T>(db: Pool | PoolClient, connection: Connection, fn: (access: string) => Promise<T>) {
     try {
       const access = await this.accessFor(db, connection);
       try {

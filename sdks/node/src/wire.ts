@@ -28,10 +28,28 @@ export type CalendarNotification<T extends CalendarType = CalendarType> = Delive
   type: T; ref: EventRef; event: CalendarEvent; reason?: "provider_cancelled_or_removed";
 };
 export type ProviderGap = Delivery & { type: "connection.gap"; reason: "provider_cursor_expired" };
+export interface Room {
+  email: string;
+  name: string;
+  buildingId?: string;
+  floorName?: string;
+  capacity?: number;
+  resourceType?: string;
+  category?: string;
+  features: string[];
+}
+export interface Building { id: string; name: string; floorNames: string[] }
+export interface FreeBusyQuery { timeMin: string; timeMax: string; calendars: string[] }
+export interface BusyPeriod { start: string; end: string }
+export interface FreeBusyError { domain: string; reason: string }
+export interface CalendarBusy { busy: BusyPeriod[]; errors?: FreeBusyError[] }
+export interface FreeBusyResult { timeMin: string; timeMax: string; calendars: Record<string, CalendarBusy> }
 export type Notification = CalendarNotification | ProviderGap;
 
 export class CalendarError extends Error {
-  constructor(readonly code: string, readonly status?: number, readonly requestId?: string, readonly retryAfter?: number) {
+  constructor(readonly code: string, readonly status?: number, readonly requestId?: string, readonly retryAfter?: number,
+    /** Google OAuth scopes the connection must be reauthorized with, reported with `INSUFFICIENT_SCOPE`. */
+    readonly missingScopes?: string[]) {
     super(code);
     this.name = "CalendarError";
   }
@@ -45,6 +63,7 @@ const version = /^"[\x21\x23-\x7e]{1,256}"$/;
 const cursor = /^[1-9]\d{0,18}\.[A-Za-z0-9_-]{43}$/;
 const date = /^\d{4}-\d{2}-\d{2}$/;
 const dateTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+export const scopePattern = /^https:\/\/www\.googleapis\.com\/auth\/[a-z.]{1,128}$/;
 const fields = ["status", "title", "start", "end", "location", "myResponse", "recurringEventId", "originalStartTime"];
 
 export function requireValid(condition: unknown, code = "INVALID_RESPONSE"): asserts condition {
@@ -96,6 +115,38 @@ export function decodeEvent(value: unknown): CalendarEvent {
     rsvpStatuses.includes(item.myResponse as Rsvp));
   requireValid(item.recurringEventId === undefined || matches(item.recurringEventId, eventPattern));
   return item as unknown as CalendarEvent;
+}
+
+const requiredText = (value: unknown, max: number) => typeof value === "string" && value.length >= 1 && value.length <= max;
+const optionalText = (value: unknown, max: number) => value === undefined || requiredText(value, max);
+
+export function decodeRoom(value: unknown): Room {
+  const item = object(value);
+  requireValid(matches(item.email, calendarPattern) && requiredText(item.name, 8192) &&
+    ["buildingId", "floorName", "resourceType", "category"].every(field => optionalText(item[field], 8192)) &&
+    (item.capacity === undefined || (Number.isSafeInteger(item.capacity) && (item.capacity as number) >= 0)) &&
+    Array.isArray(item.features) && item.features.every(feature => typeof feature === "string" && feature.length <= 8192));
+  return item as unknown as Room;
+}
+
+export function decodeBuilding(value: unknown): Building {
+  const item = object(value);
+  requireValid(requiredText(item.id, 1024) && requiredText(item.name, 8192) && Array.isArray(item.floorNames) &&
+    item.floorNames.every(floor => typeof floor === "string" && floor.length <= 8192));
+  return item as unknown as Building;
+}
+
+export function decodeFreeBusy(value: unknown): FreeBusyResult {
+  const item = object(value);
+  requireValid(validDateTime(item.timeMin) && validDateTime(item.timeMax));
+  for (const [id, entry] of Object.entries(object(item.calendars))) {
+    const calendar = object(entry);
+    requireValid(requiredText(id, 1024) && Array.isArray(calendar.busy) &&
+      calendar.busy.every(period => validDateTime(object(period).start) && validDateTime(object(period).end)) &&
+      (calendar.errors === undefined || (Array.isArray(calendar.errors) && calendar.errors.every(error =>
+        requiredText(object(error).domain, 128) && requiredText(object(error).reason, 128)))));
+  }
+  return item as unknown as FreeBusyResult;
 }
 
 export function decodeNotification(value: unknown, connectionId?: string): Notification {

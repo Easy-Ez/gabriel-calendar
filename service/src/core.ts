@@ -14,6 +14,7 @@ const errors = {
   INVALID_ARGUMENT: [400, "Invalid request"],
   AUTH_REQUIRED: [401, "Authorization is required"],
   FORBIDDEN: [403, "Operation is outside the authorized scope"],
+  INSUFFICIENT_SCOPE: [403, "The connection was not granted a Google permission this operation needs"],
   OAUTH_CONSENT_DENIED: [403, "Google consent was declined or blocked"],
   OAUTH_SCOPE_MISSING: [403, "Google did not grant all required Calendar permissions"],
   OAUTH_OFFLINE_GRANT_MISSING: [403, "Google did not grant offline access"],
@@ -36,7 +37,7 @@ const errors = {
 
 export class ApiError extends Error {
   readonly status: number;
-  constructor(readonly code: keyof typeof errors, readonly retryAfter?: number) {
+  constructor(readonly code: keyof typeof errors, readonly retryAfter?: number, readonly missingScopes?: string[]) {
     super(errors[code][1]);
     this.status = errors[code][0];
   }
@@ -150,6 +151,7 @@ export interface Connection {
   calendar_id: string;
   refresh_ciphertext: string | null;
   status: "active" | "auth_required" | "disconnected";
+  granted_scopes: string[];
   sync_token: string | null;
   last_sync_at: Date | null;
   last_webhook_at: Date | null;

@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError, calendarId, callbackPath, eventId, log, opaque, record, text, uuid, webhookPath } from "./core.js";
-import { createInput, guestNotification, responses, updateInput, validVersion } from "./google.js";
+import { createInput, freeBusyInput, guestNotification, responses, updateInput, validVersion } from "./google.js";
 import type { GoogleWrite, Rsvp } from "./google.js";
 import type { CalendarService } from "./service.js";
 import { admin } from "./admin.js";
@@ -135,6 +135,18 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
     query(url, []);
     return ok(await service.status(credential, id));
   }
+  if (parts.length === 5 && parts[4] === "rooms" && method === "GET") {
+    query(url, []);
+    return ok(await service.rooms(credential, id));
+  }
+  if (parts.length === 5 && parts[4] === "buildings" && method === "GET") {
+    query(url, []);
+    return ok(await service.buildings(credential, id));
+  }
+  if (parts.length === 5 && parts[4] === "freebusy" && method === "POST") {
+    query(url, []);
+    return ok(await service.freeBusy(credential, id, freeBusyInput(await body(req, ["timeMin", "timeMax", "calendars"]))));
+  }
   if (parts[4] === "consumers") {
     if (parts.length === 7) {
       const consumer = segment(parts[5], uuid);
@@ -156,7 +168,7 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
       query(url, []);
       const key = header(req, "idempotency-key");
       if (!key || !/^[A-Za-z0-9_-]{1,128}$/.test(key)) throw new ApiError("INVALID_ARGUMENT");
-      const input = createInput(await body(req, ["title", "start", "end", "showAs", "guests", "notifyGuests"]));
+      const input = createInput(await body(req, ["title", "start", "end", "showAs", "guests", "notifyGuests", "rooms"]));
       return writeReply(await service.create(credential, id, calendar, key, input), 201);
     }
     if (parts.length === 7 && method === "GET") {
@@ -255,16 +267,18 @@ async function handle(service: CalendarService, req: IncomingMessage, res: Serve
     }
     if (res.headersSent) {
       if (shutdown?.aborted) return void res.end();
-      const data = { error: { code: failure.code, message: failure.message }, requestId: id,
-        status: failure.status, retryAfter: failure.retryAfter };
+      const data = { error: errorBody(failure), requestId: id, status: failure.status, retryAfter: failure.retryAfter };
       return void res.end(`event: error\ndata: ${JSON.stringify(data)}\n\n`);
     }
     if (failure.retryAfter) res.setHeader("Retry-After", failure.retryAfter);
     res.writeHead(failure.status, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ error: { code: failure.code, message: failure.message }, requestId: id }));
+    res.end(JSON.stringify({ error: errorBody(failure), requestId: id }));
   }
 }
 
+function errorBody(failure: ApiError) {
+  return { code: failure.code, message: failure.message, ...(failure.missingScopes && { missingScopes: failure.missingScopes }) };
+}
 
 async function writeFrame(res: ServerResponse, frame: string, signal: AbortSignal) {
   if (signal.aborted || res.destroyed) return;

@@ -19,6 +19,11 @@ import { CalendarService } from "../src/service.js";
 import { observeVisibility } from "../src/visibility.js";
 
 const calendar = "guest@example.invalid";
+const room = "c_synthetic01@resource.calendar.google.com";
+const requiredScopes = ["https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+  "https://www.googleapis.com/auth/calendar.events.owned"];
+const freeBusyScope = "https://www.googleapis.com/auth/calendar.freebusy";
+const roomsScope = "https://www.googleapis.com/auth/admin.directory.resource.calendar.readonly";
 const invited = (id: string, title = "Synthetic meeting") => ({
   id, etag: '"v1"', summary: title, status: "confirmed",
   start: { date: "2030-01-01" }, end: { date: "2030-01-02" },
@@ -129,6 +134,10 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   let oauthChallenge = "";
   let grantRefresh = true;
   let grantFullScope = true;
+  let grantOptionalScopes = true;
+  let directoryCalls = 0;
+  let freeBusyStatus = 200;
+  let roomCreates = 0;
   let primaryOwner = true;
   let duringExchange: (() => Promise<void>) | undefined;
   let duringBaseline: (() => Promise<void>) | undefined;
@@ -170,7 +179,8 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
           return send({
             access_token: access, expires_in: 20,
             ...(grantRefresh ? { refresh_token: refresh } : {}),
-            ...(grantFullScope ? {} : { scope: "https://www.googleapis.com/auth/calendar.calendarlist.readonly" }),
+            ...(!grantFullScope ? { scope: requiredScopes[0] } :
+              grantOptionalScopes ? {} : { scope: ["openid", ...requiredScopes].join(" ") }),
           });
         }
         refreshes++;
@@ -182,6 +192,35 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
       if (path === "/userinfo") return send({ sub: authorizedSubject });
       if (path === "/users/me/calendarList/primary") {
         return send({ id: authorizedCalendar, accessRole: primaryOwner ? "owner" : "reader", primary: true });
+      }
+      if (path === "/directory/customer/my_customer/resources/calendars") {
+        directoryCalls++;
+        assert.equal(url.searchParams.get("maxResults"), "500");
+        assert.match(url.searchParams.get("fields")!, /^nextPageToken,items\(resourceName,resourceEmail,/);
+        if (!url.searchParams.has("pageToken")) {
+          return send({ items: [{ resourceName: "Synthetic Room", resourceEmail: room, buildingId: "synthetic-building",
+            floorName: "7", capacity: 8, resourceType: "Meeting room", resourceCategory: "CONFERENCE_ROOM",
+            featureInstances: [{ feature: { name: "Display" } }] }], nextPageToken: "rooms-2" });
+        }
+        assert.equal(url.searchParams.get("pageToken"), "rooms-2");
+        return send({ items: [{ resourceName: "Synthetic Booth", resourceEmail: "c_synthetic02@resource.calendar.google.com" }] });
+      }
+      if (path === "/directory/customer/my_customer/resources/buildings") {
+        return send({ buildings: [{ buildingId: "synthetic-building", buildingName: "Synthetic Tower", floorNames: ["6", "7"] }] });
+      }
+      if (path === "/freeBusy") {
+        assert.equal(req.method, "POST");
+        const query = JSON.parse(await data());
+        assert.deepEqual(query, { timeMin: "2030-01-03T01:00:00.000Z", timeMax: "2030-01-03T10:00:00.000Z",
+          items: [{ id: "primary" }, { id: room }, { id: "missing@example.invalid" }] });
+        if (freeBusyStatus !== 200) {
+          return send({ error: { code: 403, errors: [{ reason: "insufficientPermissions" }] } }, freeBusyStatus);
+        }
+        return send({ kind: "calendar#freeBusy", timeMin: query.timeMin, timeMax: query.timeMax, calendars: {
+          primary: { busy: [{ start: "2030-01-03T02:00:00Z", end: "2030-01-03T03:00:00Z" }] },
+          [room]: { busy: [] },
+          "missing@example.invalid": { errors: [{ domain: "global", reason: "notFound" }], busy: [] },
+        } });
       }
       if (path === "/channels/stop") {
         const channel = JSON.parse(await data());
@@ -229,8 +268,15 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
           if (createdEvents.has(id)) return send({}, 409);
           const entry = { id, summary, start, end, status: "confirmed", etag: '"created"', iCalUID: id + "@provider.example.invalid",
             organizer: { email: calendar, self: true }, attendees: attendees ?? [], extendedProperties };
-          if (attendees) {
-            assert.deepEqual(attendees, [{ email: visitorCalendar }]);
+          const people = (attendees ?? []).filter((attendee: { resource?: boolean }) => !attendee.resource);
+          const resources = (attendees ?? []).filter((attendee: { resource?: boolean }) => attendee.resource);
+          if (resources.length) {
+            roomCreates++;
+            assert.deepEqual(resources, [{ email: room, resource: true }]);
+            if (!people.length) assert.equal(url.searchParams.get("sendUpdates"), null);
+          }
+          if (people.length) {
+            assert.deepEqual(people, [{ email: visitorCalendar }]);
             const mode = url.searchParams.get("sendUpdates");
             guestWrites.push("create:" + mode);
             if (mode === "all") visitorChanges.push({ ...entry, id: "copy" + id, organizer: { email: calendar },
@@ -274,7 +320,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
           manageCalls++;
           assert.equal(req.headers["if-match"], entry.etag);
           const mode = url.searchParams.get("sendUpdates");
-          const withGuests = entry.attendees.length > 0;
+          const withGuests = entry.attendees.some(attendee => !(attendee as { resource?: boolean }).resource);
           if (withGuests) guestWrites.push(req.method + ":" + mode);
           else assert.equal(mode, "none");
           if (manageStatus !== 200) return send({}, manageStatus);
@@ -318,7 +364,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   const provider = await listen(fake);
   t.after(() => { fake.close(); fake.closeAllConnections(); });
   const google = new Google(config, { auth: provider + "/authorize", token: provider + "/token", calendar: provider,
-    userinfo: provider + "/userinfo" });
+    userinfo: provider + "/userinfo", directory: provider + "/directory" });
   let service = new CalendarService(pool, config, google);
   const serving = service;
   await serving.startDelivery();
@@ -393,7 +439,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
     assert.equal(auth.searchParams.get("access_type"), "offline");
     assert.equal(auth.searchParams.get("prompt"), "select_account consent");
     assert.equal(auth.searchParams.get("code_challenge_method"), "S256");
-    assert(auth.searchParams.get("scope")?.split(" ").includes("openid"));
+    assert.deepEqual(auth.searchParams.get("scope")?.split(" "), ["openid", ...requiredScopes, freeBusyScope, roomsScope]);
     oauthChallenge = auth.searchParams.get("code_challenge")!;
     return { credential: sessionCredential as string, path: "/v1/connect-sessions/" + sessionId, callback: base + callbackPath + "?" +
       new URLSearchParams({ code, state: auth.searchParams.get("state")! }) };
@@ -487,9 +533,40 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   const path = "/v1/connections/" + connectionId;
   assert.equal((await request(path, teamToken)).status, 401);
   const secondReader = await enroll();
-  const capabilities = ["events.read", "events.rsvp", "events.create", "events.update", "events.cancel"];
+  const capabilities = ["events.read", "events.rsvp", "events.create", "events.update", "events.cancel",
+    "freebusy.read", "rooms.read"];
   assert.deepEqual((await json(await request(path, reader.credential))).capabilities, capabilities);
   assert.deepEqual((await json(await request(path, secondReader.credential))).capabilities, capabilities);
+
+  assert.equal((await request(path + "/rooms", teamToken)).status, 401);
+  assert.deepEqual(await json(await request(path + "/rooms", reader.credential)), { rooms: [
+    { email: room, name: "Synthetic Room", features: ["Display"], buildingId: "synthetic-building", floorName: "7",
+      capacity: 8, resourceType: "Meeting room", category: "CONFERENCE_ROOM" },
+    { email: "c_synthetic02@resource.calendar.google.com", name: "Synthetic Booth", features: [] },
+  ] });
+  assert.equal(directoryCalls, 2);
+  assert.equal((await request(path + "/rooms?limit=1", reader.credential)).status, 400);
+  assert.deepEqual(await json(await request(path + "/buildings", reader.credential)), { buildings: [
+    { id: "synthetic-building", name: "Synthetic Tower", floorNames: ["6", "7"] }] });
+  const busyQuery = { timeMin: "2030-01-03T09:00:00+08:00", timeMax: "2030-01-03T18:00:00+08:00",
+    calendars: ["primary", room, "missing@example.invalid"] };
+  assert.deepEqual(await json(await request(path + "/freebusy", secondReader.credential, "POST", busyQuery)), {
+    timeMin: "2030-01-03T01:00:00.000Z", timeMax: "2030-01-03T10:00:00.000Z", calendars: {
+      primary: { busy: [{ start: "2030-01-03T02:00:00Z", end: "2030-01-03T03:00:00Z" }] },
+      [room]: { busy: [] },
+      "missing@example.invalid": { busy: [], errors: [{ domain: "global", reason: "notFound" }] },
+    } });
+  for (const invalid of [{ calendars: [] }, { calendars: ["primary", "primary"] }, { calendars: ["bad id"] },
+    { calendars: Array.from({ length: 51 }, (_, i) => `user${i}@example.invalid`) },
+    { timeMax: busyQuery.timeMin }, { timeMin: "2030-01-03T09:00:00" }, { items: [] }]) {
+    assert.equal((await request(path + "/freebusy", reader.credential, "POST", { ...busyQuery, ...invalid })).status, 400);
+  }
+  freeBusyStatus = 403;
+  assert.deepEqual((await json(await request(path + "/freebusy", reader.credential, "POST", busyQuery), 403)).error, {
+    code: "INSUFFICIENT_SCOPE", message: "The connection was not granted a Google permission this operation needs",
+    missingScopes: [freeBusyScope] });
+  freeBusyStatus = 200;
+  assert.equal((await json(await request(path, reader.credential))).status, "active");
   const readerPath = path + "/consumers/" + reader.consumerId;
   const secondReaderPath = path + "/consumers/" + secondReader.consumerId;
   const streamReader = await enroll();
@@ -897,6 +974,18 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert.equal((await json(await request(canonicalPath + "/" + quietEvent.ref.eventId + "/cancel", reader.credential,
     "POST", { notifyGuests: false }, { "If-Match": quietEvent.version }))).status, "cancelled");
   assert.deepEqual(guestWrites, ["create:all", "PATCH:none", "PATCH:all", "DELETE:all", "create:none", "DELETE:none"]);
+  const booking = { ...input, title: "Synthetic room booking", rooms: [room] };
+  const bookingKey = { "Idempotency-Key": "synthetic-room-booking" };
+  for (const invalid of [{ rooms: ["person@example.invalid"] }, { rooms: [room, room.toUpperCase()] },
+    { rooms: Array.from({ length: 5 }, (_, i) => `c_synthetic1${i}@resource.calendar.google.com`) }, { rooms: room }]) {
+    assert.equal((await request(createPath, reader.credential, "POST", { ...booking, ...invalid }, bookingKey)).status, 400);
+  }
+  const booked = await json(await request(createPath, reader.credential, "POST", booking, bookingKey), 201);
+  assert.equal(roomCreates, 1);
+  assert.equal(booked.title, booking.title);
+  assert.equal((await json(await request(canonicalPath + "/" + booked.ref.eventId + "/cancel", reader.credential,
+    "POST", {}, { "If-Match": booked.version }))).status, "cancelled");
+  assert.equal(guestWrites.length, 6);
 
   await pool.query("UPDATE notifications SET observed_at=now()-interval '2 minutes' WHERE connection_id=$1", [connectionId]);
   await service.tick();
@@ -911,9 +1000,19 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert.equal((await json(await request(path, reader.credential))).status, "auth_required");
 
   revoke = false;
+  grantOptionalScopes = false;
   const reconnect = await begin();
   assert.equal((await fetch(reconnect.callback)).status, 200);
   assert.equal((await json(await request(reconnect.path, reconnect.credential))).connectionId, connectionId);
+  assert.deepEqual((await json(await request(path, reader.credential))).capabilities, capabilities.slice(0, 5));
+  const scopeError = async (response: Promise<Response>, scope: string) => assert.deepEqual(
+    (await json(await response, 403)).error.missingScopes, [scope]);
+  const calls = directoryCalls;
+  await scopeError(request(path + "/rooms", reader.credential), roomsScope);
+  await scopeError(request(path + "/buildings", reader.credential), roomsScope);
+  await scopeError(request(path + "/freebusy", reader.credential, "POST", busyQuery), freeBusyScope);
+  assert.equal(directoryCalls, calls);
+  grantOptionalScopes = true;
   assert.deepEqual(await setupState(), initialTiming);
   const remainingRsvp = path + "/calendars/" + encodeURIComponent(calendar) + "/events/anotherinvite/rsvp";
   for (const status of ["accepted", "declined"]) {
