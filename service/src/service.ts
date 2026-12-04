@@ -599,6 +599,20 @@ export class CalendarService {
     return { events, ...(rows.length > limit ? { nextPageCursor: events.at(-1)!.ref.eventId } : {}) };
   }
 
+  /** Reads the event from Google, so its version reflects changes that produce no notification. */
+  async event(bearer: string, id: string, calendar: string, event: string) {
+    await this.grant(bearer, id);
+    const connection = await this.connection(id);
+    this.active(connection);
+    if (calendar !== "primary" && calendar !== connection.calendar_id) throw new ApiError("NOT_FOUND");
+    try {
+      return await this.withAccess(this.pool, connection, access => this.google.event(access, connection.calendar_id, event));
+    } catch (error) {
+      if (error instanceof GoogleError) throw providerError(error);
+      throw error;
+    }
+  }
+
   async rsvp(bearer: string, id: string, calendar: string, event: string, status: Rsvp, version?: string) {
     await this.grant(bearer, id);
     const result = await this.exclusive(id, async db => {

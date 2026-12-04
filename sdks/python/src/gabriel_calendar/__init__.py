@@ -295,6 +295,15 @@ class _Events:
                                       if updating else event.status == "cancelled"))
         return event
 
+    async def get(self, ref: EventRef) -> CalendarEvent:
+        """Reads the event from Google, including a version changed by guest replies or room bookings."""
+        require(isinstance(ref, EventRef) and matches(ref.calendar_id, CALENDAR_ID) and matches(ref.event_id, EVENT_ID),
+                "INVALID_ARGUMENT")
+        path = f"{self._client._path}/calendars/{quote(ref.calendar_id, safe='')}/events/{quote(ref.event_id, safe='')}"
+        event = decode_event(await _request(self._client._base, path, self._client._credential))
+        require(ref.calendar_id in ("primary", event.ref.calendar_id) and event.ref.event_id == ref.event_id)
+        return event
+
     async def list_invitations(
         self, *, calendar_id: str = "primary", page_cursor: str | None = None, limit: int | None = None,
     ) -> InvitationPage:

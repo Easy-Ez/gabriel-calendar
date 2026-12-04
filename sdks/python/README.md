@@ -70,13 +70,14 @@ Register handlers and enter `async with client` as above. The SDK acknowledges n
 | Register a handler | `client.on(type, handler)` returns an unsubscribe function, or use `@client.on(type)` |
 | Start and stop SSE | `async with client`, or `await client.start()` and `await client.stop()` |
 | List pending invitations | `await client.events.list_invitations(calendar_id=..., page_cursor=..., limit=...)` |
+| Read an event's current version | `await client.events.get(ref)` |
 | Reply to an invitation | `await client.events.rsvp(ref, status, if_match=...)` |
 | Create an event | `await client.events.create("primary", title=..., start=..., end=..., idempotency_key=..., notify_guests=...)` |
 | Update or cancel | `await client.events.update(ref, start=..., end=..., if_match=..., notify_guests=...)` or `await client.events.cancel(ref, if_match=..., notify_guests=...)` |
 | List rooms and buildings | `await client.rooms.list()` and `await client.rooms.list_buildings()` |
 | Query free/busy | `await client.freebusy.query(time_min=..., time_max=..., calendars=[...])` |
 
-Register handlers for `invitation.received`, `event.created`, `event.updated`, `event.cancelled`, or `event.rsvp_changed`. RSVP accepts `accepted`, `tentative`, or `declined`. Use the `ref` and current `version` from the event snapshot when updating or cancelling.
+Register handlers for `invitation.received`, `event.created`, `event.updated`, `event.cancelled`, or `event.rsvp_changed`. RSVP accepts `accepted`, `tentative`, or `declined`. Use the `ref` and current `version` from the event snapshot when updating or cancelling. Guest replies and room booking responses change the version without a notification: after `VERSION_CONFLICT`, read the latest version with `events.get(ref)`.
 
 The consumer grant supports writing to the linked primary calendar. Set `notify_guests` explicitly to `True` or `False` when creating, updating or cancelling an event with guests.
 

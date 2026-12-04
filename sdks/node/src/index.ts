@@ -221,6 +221,7 @@ export class CalendarClient {
       this.createEvent(calendarId, input, options),
     update: (ref: EventRef, patch: UpdateEventPatch, options: ManageEventOptions) => this.updateEvent(ref, patch, options),
     cancel: (ref: EventRef, options: ManageEventOptions) => this.manageEvent(ref, options),
+    get: (ref: EventRef) => this.getEvent(ref),
     listInvitations: (query?: InvitationQuery) => this.listInvitations(query),
     rsvp: (ref: EventRef, status: Rsvp, options?: { ifMatch?: string }) => this.rsvp(ref, status, options?.ifMatch),
   };
@@ -311,6 +312,14 @@ export class CalendarClient {
     requireValid(Array.isArray(result.events) && result.events.length <= 100 &&
       (result.nextPageCursor === undefined || matches(result.nextPageCursor, eventPattern)));
     return { events: result.events.map(decodeEvent), nextPageCursor: result.nextPageCursor };
+  }
+
+  private async getEvent(ref: EventRef) {
+    requireValid(ref && matches(ref.calendarId, calendarPattern) && matches(ref.eventId, eventPattern), "INVALID_ARGUMENT");
+    const path = `${this.path}/calendars/${encodeURIComponent(ref.calendarId)}/events/${encodeURIComponent(ref.eventId)}`;
+    const event = decodeEvent(await request(this.base, path, this.credential));
+    requireValid((ref.calendarId === "primary" || event.ref.calendarId === ref.calendarId) && event.ref.eventId === ref.eventId);
+    return event;
   }
 
   private async rsvp(ref: EventRef, status: Rsvp, ifMatch?: string) {
