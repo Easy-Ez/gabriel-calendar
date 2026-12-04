@@ -244,3 +244,5 @@ class Conformance(unittest.IsolatedAsyncioTestCase):
             booked = await client.events.create("primary", title=raw["title"], start=raw["start"], end=raw["end"],
                                                 rooms=raw["rooms"], idempotency_key=FIXTURE["roomCreateKey"])
             self.assertEqual(booked.ref.event_id, "syntheticroom")
+            latest = await client.events.get(booked.ref)
+            self.assertEqual(latest.version, '"replied"')

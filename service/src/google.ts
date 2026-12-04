@@ -344,6 +344,12 @@ export class Google {
     return identity.sub;
   }
 
+  async event(access: string, calendar: string, id: string) {
+    const event = observe(calendar, await this.calendar(access, `/calendars/${encoded(calendar)}/events/${encoded(id)}`)).event;
+    if (event.ref.eventId !== id) throw malformed();
+    return event;
+  }
+
   async readCopy(access: string, calendar: string, id: string, deadline: AbortSignal) {
     if (!text(id, 1024) || /\s/.test(id) || !eventId.test(id)) throw new ApiError("INVALID_ARGUMENT");
     const params = new URLSearchParams({ fields: copyFields });

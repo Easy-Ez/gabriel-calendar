@@ -20,6 +20,7 @@ Use HTTPS and `Authorization: Bearer <credential>` on SDK routes. The team token
 | `POST /v1/connections/{connectionId}/consumers/{consumerId}/ack` | Matching consumer grant | `204` after advancing the contiguous processed prefix. The JSON body contains the last processed `cursor` |
 | `GET /v1/connections/{connectionId}/calendars/{calendarId}/events?rsvp=needsAction` | Bound consumer grant | `200` with `events` and optional `nextPageCursor`. Accepts `primary` or the canonical calendar ID. Use `pageCursor` and `limit` (1–100, default 50) to paginate |
 | `POST /v1/connections/{connectionId}/calendars/{calendarId}/events` | Bound consumer grant | `201` with the Google-confirmed event. Accepts `primary` or the canonical ID of the connected primary calendar |
+| `GET /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}` | Bound consumer grant | `200` with the event snapshot Google currently reports, including its current `version`. Accepts `primary` or the canonical ID of the connected primary calendar |
 | `PATCH /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}` | Bound consumer grant | `200` with the updated Google event snapshot and its new version |
 | `POST /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}/cancel` | Bound consumer grant | `200` with the event reference and `status: "cancelled"` after Google confirms deletion |
 | `PUT /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}/rsvp` | Bound consumer grant | `200` with Google's confirmed event snapshot. The JSON body contains only `status`, one of `accepted`, `tentative` or `declined`. Send the canonical calendar ID and optionally pass the event's `version` as `If-Match` |
@@ -68,7 +69,7 @@ Send an `Idempotency-Key` header with 1–128 ASCII letters, digits, underscores
 
 ### Updating and cancelling events
 
-Use the canonical reference and current `version` from a Google-confirmed snapshot, such as a create response or a notification. Send the version as `If-Match`. A stale version returns `VERSION_CONFLICT`; an event that Google reports as removed returns `NOT_FOUND`. An uncertain provider write returns `OUTCOME_UNKNOWN`. Check the latest observed state before sending another write.
+Use the canonical reference and current `version` from a Google-confirmed snapshot, such as a create response or a notification. Send the version as `If-Match`. A stale version returns `VERSION_CONFLICT`; an event that Google reports as removed returns `NOT_FOUND`. Guest replies and room booking responses change the version without a notification, because they change no tracked field. After `VERSION_CONFLICT`, read the event with `events.get(ref)` and retry with its version if the change still applies. An uncertain provider write returns `OUTCOME_UNKNOWN`. Check the latest observed state before sending another write.
 
 Update accepts a new `title`, a pair of `start` and `end`, or both. These fields follow the same validation as creation. Both operations require a primary-calendar timed single event organized by the linked account. For an event with guests, both operations require a boolean `notifyGuests` in the body. Rooms do not count as guests. For an event without guests, the cancel body can be empty JSON `{}`. Update preserves the guest and room list.
 
@@ -139,6 +140,7 @@ Errors use `{ "error": { "code": "...", "message": "..." }, "requestId": "..." }
 | Create an event | `await client.events.create("primary", { title, start, end, showAs }, { idempotencyKey })` | `await client.events.create("primary", title=title, start=start, end=end, show_as=show_as, idempotency_key=key)` |
 | Update an event | `await client.events.update(ref, { start, end }, { ifMatch })` | `await client.events.update(ref, start=start, end=end, if_match=version)` |
 | Cancel an event | `await client.events.cancel(ref, { ifMatch })` | `await client.events.cancel(ref, if_match=version)` |
+| Read an event | `await client.events.get(ref)` | `await client.events.get(ref)` |
 | Set RSVP | `await client.events.rsvp(ref, status, { ifMatch })` | `await client.events.rsvp(ref, status, if_match=...)` |
 | List rooms | `await client.rooms.list()` returns `Room[]` | `await client.rooms.list()` returns `list[Room]` |
 | List buildings | `await client.rooms.listBuildings()` returns `Building[]` | `await client.rooms.list_buildings()` returns `list[Building]` |
@@ -214,6 +216,5 @@ The following paths and SDK operations are reserved in the design for a later ph
 | `GET /calendars/{calendarId}` | `client.calendars.get(id)` |
 | `PATCH /calendars/{calendarId}` | `client.calendars.update(id, patch)` |
 | `GET /calendars/{calendarId}/events` with time range and other filters | `client.events.list(query)` |
-| `GET /calendars/{calendarId}/events/{eventId}` | `client.events.get(ref)` |
 
 Calendar metadata includes title, description, time zone and access role. Event creation initially supports single events. Writes to an existing recurring event use a concrete instance. `primary` is accepted for list and create operations. Creates accept an `Idempotency-Key` scoped to project, connection and operation. A reused key with a changed body is a conflict. Version-sensitive writes support `If-Match`. Event writes affecting guests require a guest notification policy.

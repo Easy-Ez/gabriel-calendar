@@ -860,6 +860,26 @@
           "dateTime": "2030-01-03T05:00:00.000Z"
         }
       }
+    },
+    {
+      "method": "GET",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/calendars/guest%40example.invalid/events/syntheticroom",
+      "status": 200,
+      "payload": {
+        "ref": {
+          "calendarId": "guest@example.invalid",
+          "eventId": "syntheticroom"
+        },
+        "status": "confirmed",
+        "version": "\"replied\"",
+        "title": "Synthetic room booking",
+        "start": {
+          "dateTime": "2030-01-03T04:00:00.000Z"
+        },
+        "end": {
+          "dateTime": "2030-01-03T05:00:00.000Z"
+        }
+      }
     }
   ]
 }

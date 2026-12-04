@@ -180,6 +180,10 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
       }
       return ok(await service.invitations(credential, id, calendar, cursor ?? "", integer(params.get("limit"), 50, 1, 100)));
     }
+    if (parts.length === 8 && method === "GET") {
+      query(url, []);
+      return ok(await service.event(credential, id, calendar, segment(parts[7], eventId)));
+    }
     const update = parts.length === 8 && method === "PATCH";
     const cancel = parts.length === 9 && parts[8] === "cancel" && method === "POST";
     if (update || cancel) {

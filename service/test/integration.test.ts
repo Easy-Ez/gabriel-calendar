@@ -1057,8 +1057,20 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert.deepEqual((await google.readCopy(access, visitorCalendar, guestCopyId!, AbortSignal.timeout(1000)))?.event.start,
     guestMove.start);
   await guestNotice(3, "event.updated");
+  // A guest reply changes the organizer's version without a notification.
+  const answered = live.get(guestEvent.ref.eventId)!;
+  live.set(answered.id, { ...answered, etag: '"replied"',
+    attendees: answered.attendees.map(attendee => ({ ...attendee, responseStatus: "tentative" })) });
+  assert.equal((await json(await request(guestPath + "/cancel", reader.credential, "POST",
+    { notifyGuests: true }, { "If-Match": guestMove.version }), 409)).error.code, "VERSION_CONFLICT");
+  assert.equal((await request(guestPath, visitorReader.credential)).status, 401);
+  assert.equal((await request(canonicalPath + "/absent", reader.credential)).status, 404);
+  assert.equal((await request(guestPath + "?fields=etag", reader.credential)).status, 400);
+  const latest = await json(await request(guestPath, reader.credential));
+  assert.deepEqual(await json(await request(createPath + "/" + guestEvent.ref.eventId, reader.credential)), latest);
+  assert.deepEqual(latest, { ...guestMove, version: '"replied"' });
   assert.equal((await directWrite(request(guestPath + "/cancel", reader.credential, "POST",
-    { notifyGuests: true }, { "If-Match": guestMove.version }))).status, "cancelled");
+    { notifyGuests: true }, { "If-Match": latest.version }))).status, "cancelled");
   assert.equal((await google.readCopy(access, visitorCalendar, guestCopyId!, AbortSignal.timeout(1000)))?.event.status,
     "cancelled");
   assert.equal(await google.readCopy(access, visitorCalendar, "absent", AbortSignal.timeout(1000)), undefined);

@@ -25,7 +25,7 @@ The service records the first onboarding milestones from account binding through
 | `event.rsvp_changed` | The linked user's response is the only tracked field to change |
 | `connection.gap` | Google invalidates its sync token and a full reconciliation succeeds. The reason is `provider_cursor_expired` |
 
-One observed revision emits one primary calendar notification. If details and RSVP change together, `event.updated` carries both changed fields. Provider content such as titles and locations must be rendered as text by consumers.
+One observed revision emits at most one primary calendar notification. A revision that changes no tracked field, such as another attendee's reply or a room accepting a booking, emits none, although Google gives the event a new version. If details and RSVP change together, `event.updated` carries both changed fields. Provider content such as titles and locations must be rendered as text by consumers.
 
 ## Delivery
 
@@ -50,7 +50,7 @@ A create targets the bound primary calendar after the baseline is established. B
 
 ## Event updates and cancellation
 
-The service fetches the event from the bound primary calendar and verifies that the linked account organizes a timed, standalone event. It checks the requested version and passes it to Google on the patch or deletion. Google-confirmed changes reach the SSE outbox through incremental sync. If callers need to observe both an update and a subsequent cancellation, they can wait for `event.updated` before cancelling. [Google conditional modifications](https://developers.google.com/workspace/calendar/api/guides/version-resources)
+The service fetches the event from the bound primary calendar and verifies that the linked account organizes a timed, standalone event. It checks the requested version and passes it to Google on the patch or deletion. Reading a single event fetches it from Google on request, so callers can obtain a version that changed without a notification. Google-confirmed changes reach the SSE outbox through incremental sync. If callers need to observe both an update and a subsequent cancellation, they can wait for `event.updated` before cancelling. [Google conditional modifications](https://developers.google.com/workspace/calendar/api/guides/version-resources)
 
 Creating, updating or cancelling an event with guests requires an explicit notification policy, even when suppressing notifications. Room attendees are not guests and do not require a policy. The service forwards that policy to Google and checks the current guest list before managing an existing event. It rejects incomplete attendee lists. Creation includes the normalized guest list and policy in the idempotency fingerprint. The API and SSE event snapshots contain no guest email list. Each guest's connected calendar observes its own Google event copy and gets its own notification sequence.
 

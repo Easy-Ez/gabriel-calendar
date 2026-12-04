@@ -168,4 +168,7 @@ test("rooms, free/busy, missing scopes and room bookings", { timeout: 3000 }, as
   });
   const booked = await client.events.create("primary", fixture.roomCreateInput, { idempotencyKey: fixture.roomCreateKey });
   assert.equal(booked.ref.eventId, "syntheticroom");
+  await assert.rejects(client.events.get({ calendarId: booked.ref.calendarId }), isError("INVALID_ARGUMENT"));
+  const latest = await client.events.get(booked.ref);
+  assert.equal(latest.version, '"replied"');
 });
