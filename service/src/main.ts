@@ -13,7 +13,7 @@ const { Pool } = pg;
 const migrations = ["001_initial.sql", "002_event_create.sql", "003_event_manage.sql", "004_event_guests.sql",
   "005_onboarding_timing.sql", "006_delivery_timing.sql", "007_reserved.sql", "008_consumer_write_defaults.sql",
   "009_shared_enrollment.sql", "010_admin_settings.sql", "011_admin_sessions_and_reader_leases.sql", "012_event_trace.sql",
-  "013_granted_scopes.sql"];
+  "013_granted_scopes.sql", "014_selective_oauth.sql"];
 const commands = ["migrate", "reset-admin-password"];
 
 function required(name: string, max = 8192) {

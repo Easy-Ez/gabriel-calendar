@@ -10,7 +10,7 @@ import json
 import re
 import webbrowser
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
@@ -26,12 +26,15 @@ from ._wire import (
 )
 
 __all__ = [
-    "Building", "BusyPeriod", "CalendarBusy", "CalendarClient", "CalendarError", "CalendarEvent", "EventRef",
+    "Building", "BusyPeriod", "CalendarBusy", "CalendarClient", "CalendarError", "CalendarEvent", "CalendarFeature", "EventRef",
     "EventTime", "FreeBusyError", "FreeBusyResult", "Grant", "InvitationPage", "LifecycleEvent", "Notification",
     "Room", "Rsvp", "decode_notification",
 ]
 
 Credential = Callable[[], str | Awaitable[str]]
+CalendarFeature = Literal["freebusy", "rooms"]
+CALENDAR_FEATURES: tuple[CalendarFeature, ...] = ("freebusy", "rooms")
+Browser = Callable[[str], None | Awaitable[None]]
 T = TypeVar("T")
 
 
@@ -199,6 +202,37 @@ def _frame_data(value: str) -> Any:
 async def _open_browser(url: str) -> None:
     if not await asyncio.to_thread(webbrowser.open, url):
         raise CalendarError("BROWSER_UNAVAILABLE")
+
+
+def _validate_features(features: Sequence[CalendarFeature]) -> list[CalendarFeature]:
+    require(isinstance(features, Sequence) and not isinstance(features, (str, bytes, bytearray))
+            and len(features) <= len(CALENDAR_FEATURES)
+            and all(isinstance(feature, str) and feature in CALENDAR_FEATURES for feature in features)
+            and len(set(features)) == len(features), "INVALID_ARGUMENT")
+    return list(features)
+
+
+async def _await_consent(base: str, endpoint: str, credential: Credential, features: list[CalendarFeature],
+                         open_browser: Browser | None) -> tuple[str, str, str]:
+    session = object_value(await _request(base, endpoint, credential, method="POST", body={"features": features}))
+    accepted = session.get("requestedFeatures")
+    if not isinstance(accepted, list):
+        raise CalendarError("SELECTIVE_OAUTH_UNSUPPORTED")
+    require(accepted == features and matches(session.get("sessionId"), UUID)
+            and matches(session.get("sessionCredential"), CREDENTIAL))
+    session_credential = session["sessionCredential"]
+    path = f"/v1/connect-sessions/{session['sessionId']}"
+    await _result((open_browser or _open_browser)(validated_url(session.get("authorizationUrl"))))
+    while True:
+        result = object_value(await _request(base, path, lambda: session_credential))
+        if result.get("status") == "failed":
+            raise CalendarError("CONSENT_FAILED")
+        if result.get("status") == "connected":
+            connection_id = result.get("connectionId")
+            require(matches(connection_id, UUID))
+            return connection_id, path, session_credential
+        require(result.get("status") == "pending")
+        await asyncio.sleep(1)
 
 
 def _retryable(error: CalendarError) -> bool:
@@ -379,37 +413,47 @@ class CalendarClient:
     @classmethod
     async def connect(
         cls, *, base_url: str, token: str,
-        open_browser: Callable[[str], None | Awaitable[None]] | None = None,
+        features: Sequence[CalendarFeature] = (),
+        open_browser: Browser | None = None,
         save_grant: Callable[[Grant], None | Awaitable[None]] | None = None,
     ) -> CalendarClient:
         base = validated_url(base_url, origin_only=True)
         require(matches(token, CREDENTIAL), "INVALID_ARGUMENT")
+        requested = _validate_features(features)
         try:
             async with asyncio.timeout(15 * 60):
-                session = object_value(await _request(base, "/v1/connect-sessions", lambda: token, method="POST"))
-                require(matches(session.get("sessionId"), UUID) and matches(session.get("sessionCredential"), CREDENTIAL))
-                session_credential = session["sessionCredential"]
-                path = f"/v1/connect-sessions/{session['sessionId']}"
-                await _result((open_browser or _open_browser)(validated_url(session.get("authorizationUrl"))))
-                while True:
-                    result = object_value(await _request(base, path, lambda: session_credential))
-                    if result.get("status") == "failed":
-                        raise CalendarError("CONSENT_FAILED")
-                    if result.get("status") == "connected":
-                        connection = result.get("connectionId")
-                        require(matches(connection, UUID))
-                        grant = object_value(await _request(
-                            base, f"{path}/consumer", lambda: session_credential, method="POST",
-                        ))
-                        require(grant.get("connectionId") == connection and matches(grant.get("consumerId"), UUID)
-                                and matches(grant.get("credential"), CREDENTIAL))
-                        credential = grant["credential"]
-                        if save_grant is not None:
-                            await _result(save_grant(Grant(connection, grant["consumerId"], credential)))
-                        return cls(base_url=base, connection_id=connection, consumer_id=grant["consumerId"],
-                                   get_credential=lambda: credential)
-                    require(result.get("status") == "pending")
-                    await asyncio.sleep(1)
+                connection, path, session_credential = await _await_consent(
+                    base, "/v1/connect-sessions", lambda: token, requested, open_browser)
+                grant = object_value(await _request(
+                    base, f"{path}/consumer", lambda: session_credential, method="POST",
+                ))
+                require(grant.get("connectionId") == connection and matches(grant.get("consumerId"), UUID)
+                        and matches(grant.get("credential"), CREDENTIAL))
+                credential = grant["credential"]
+                if save_grant is not None:
+                    await _result(save_grant(Grant(connection, grant["consumerId"], credential)))
+                return cls(base_url=base, connection_id=connection, consumer_id=grant["consumerId"],
+                           get_credential=lambda: credential)
+        except TimeoutError:
+            raise CalendarError("CONSENT_EXPIRED") from None
+
+    async def get_features(self) -> list[CalendarFeature]:
+        status = object_value(await _request(self._base, self._path, self._credential))
+        capabilities = status.get("capabilities")
+        require(status.get("connectionId") == self.connection_id and isinstance(capabilities, list)
+                and all(isinstance(value, str) for value in capabilities))
+        return [feature for feature in CALENDAR_FEATURES if f"{feature}.read" in capabilities]
+
+    async def authorize_features(self, features: Sequence[CalendarFeature], *,
+                                 open_browser: Browser | None = None) -> list[CalendarFeature]:
+        requested = _validate_features(features)
+        require(bool(requested), "INVALID_ARGUMENT")
+        try:
+            async with asyncio.timeout(15 * 60):
+                connection, _, _ = await _await_consent(
+                    self._base, f"{self._path}/authorize-features", self._credential, requested, open_browser)
+                require(connection == self.connection_id)
+                return await self.get_features()
         except TimeoutError:
             raise CalendarError("CONSENT_EXPIRED") from None
 

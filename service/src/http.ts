@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError, calendarId, callbackPath, clientAddress, digest, eventId, log, opaque, record, text, uuid, webhookPath } from "./core.js";
 import { createInput, freeBusyInput, guestNotification, responses, updateInput, validVersion } from "./google.js";
-import type { GoogleWrite, Rsvp } from "./google.js";
+import type { Feature, GoogleWrite, Rsvp } from "./google.js";
 import type { CalendarService } from "./service.js";
 import { admin } from "./admin.js";
 import { RateLimiter } from "./rate-limit.js";
@@ -50,9 +50,9 @@ function integer(value: string | null, fallback: number, min: number, max: numbe
   return Number(value);
 }
 
-async function body(req: IncomingMessage, fields: readonly string[]) {
+async function body(req: IncomingMessage, fields: readonly string[], allowEmpty = false): Promise<Record<string, unknown>> {
   const type = header(req, "content-type")?.split(";")[0]?.trim().toLowerCase();
-  if (type !== "application/json") throw new ApiError("INVALID_ARGUMENT");
+  if (type !== "application/json" && !(allowEmpty && type === undefined)) throw new ApiError("INVALID_ARGUMENT");
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -64,6 +64,8 @@ async function body(req: IncomingMessage, fields: readonly string[]) {
     }
     chunks.push(bytes);
   }
+  if (allowEmpty && size === 0) return {};
+  if (type !== "application/json") throw new ApiError("INVALID_ARGUMENT");
   let input: Record<string, unknown> | undefined;
   try {
     input = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))));
@@ -72,6 +74,12 @@ async function body(req: IncomingMessage, fields: readonly string[]) {
   }
   if (!input || Object.keys(input).some(key => !fields.includes(key))) throw new ApiError("INVALID_ARGUMENT");
   return input;
+}
+
+function featureSelection(value: unknown): Feature[] {
+  if (!Array.isArray(value) || value.length > 2 || new Set(value).size !== value.length ||
+      value.some(feature => feature !== "freebusy" && feature !== "rooms")) throw new ApiError("INVALID_ARGUMENT");
+  return value as Feature[];
 }
 
 async function route(service: CalendarService, req: IncomingMessage, url: URL, signal: AbortSignal): Promise<Reply> {
@@ -116,7 +124,9 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
   }
   if (method === "POST" && pathname === "/v1/connect-sessions") {
     query(url, []);
-    return ok(await service.connect(bearer(req)), 201);
+    const token = bearer(req);
+    const input = await body(req, ["features"], true);
+    return ok(await service.connect(token, input.features === undefined ? undefined : featureSelection(input.features)), 201);
   }
   const parts = pathname.split("/");
   if (parts[1] === "v1" && parts[2] === "connect-sessions" && parts.length === 4 && method === "GET") {
@@ -135,6 +145,12 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
   if (parts.length === 4 && method === "GET") {
     query(url, []);
     return ok(await service.status(credential, id));
+  }
+  if (parts.length === 5 && parts[4] === "authorize-features" && method === "POST") {
+    query(url, []);
+    const requested = featureSelection((await body(req, ["features"])).features);
+    if (!requested.length) throw new ApiError("INVALID_ARGUMENT");
+    return ok(await service.authorizeFeatures(credential, id, requested), 201);
   }
   if (parts.length === 5 && parts[4] === "rooms" && method === "GET") {
     query(url, []);
@@ -227,7 +243,8 @@ function throttle(service: CalendarService, limiter: Limits, req: IncomingMessag
   if (pathname === webhookPath || pathname === "/healthz") return;
   const address = clientAddress(req, service.config.trustProxy);
   let wait = limiter.address.take(address);
-  if (!wait && (pathname === callbackPath || (pathname === "/v1/connect-sessions" && req.method === "POST"))) {
+  if (!wait && (pathname === callbackPath || (req.method === "POST" &&
+      (pathname === "/v1/connect-sessions" || /^\/v1\/connections\/[^/]+\/authorize-features$/.test(pathname))))) {
     wait = limiter.enrollment.take(address);
   }
   const authorization = req.headersDistinct.authorization;

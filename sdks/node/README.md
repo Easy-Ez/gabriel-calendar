@@ -52,11 +52,19 @@ const client = new CalendarClient({
 
 Register handlers and call `start()` as above. The SDK acknowledges notifications after the registered handlers succeed. Use `notificationId` to make handler side effects idempotent across restarts.
 
+## Optional permissions
+
+`connect()` requests the base calendar permissions. Pass `features: ["freebusy", "rooms"]` to request either or both optional features. To ask for a feature later, call `await client.authorizeFeatures(["rooms"])` on the active client. It opens Google consent and returns the available features. Check that the returned list contains the feature before calling its API. `await client.getFeatures()` reads the same information without opening the browser.
+
+SDK v0.5 needs a service with migration 014 for new authorizations. Saved consumer grants can still be used across the upgrade.
+
 ## Client API
 
 | What you want to do | Method |
 | --- | --- |
-| Authorize a Google account | `await CalendarClient.connect({ baseUrl, token, saveGrant })` |
+| Authorize a Google account | `await CalendarClient.connect({ baseUrl, token, features, saveGrant })` |
+| Check available optional features | `await client.getFeatures()` |
+| Add permissions to an active connection | `await client.authorizeFeatures(["rooms"])` |
 | Attach to a saved consumer | `new CalendarClient({ baseUrl, connectionId, consumerId, getCredential })` |
 | Register a handler | `client.on(type, handler)` returns an unsubscribe function |
 | Start and stop SSE | `await client.start()` and `await client.stop()` |

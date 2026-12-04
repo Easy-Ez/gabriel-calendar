@@ -122,6 +122,25 @@ test("shared SSE lifecycle, failed handler, lost ack, reconnect, gaps and writes
     .map(event => event.notificationId));
 });
 
+test("feature consent keeps the existing consumer and reports partial consent", { timeout: 3000 }, async t => {
+  const { baseUrl, grant } = await harness(t, fixture.featureAuthorizationSteps);
+  const { connectionId, consumerId } = fixture;
+  const client = new CalendarClient({ baseUrl, connectionId, consumerId, getCredential: () => grant });
+  await assert.rejects(client.authorizeFeatures(["rooms", "rooms"]), isError("INVALID_ARGUMENT"));
+  assert.deepEqual(await client.authorizeFeatures(["rooms", "freebusy"], {
+    openBrowser: url => assert.equal(url, "https://consent.example.invalid/authorize"),
+  }), ["freebusy"]);
+  assert.equal(client.consumerId, consumerId);
+});
+
+test("an older server cannot silently request all scopes", { timeout: 3000 }, async t => {
+  const [step] = fixture.steps;
+  const { requestedFeatures, ...payload } = step.payload;
+  const { baseUrl, token } = await harness(t, [{ ...step, payload }]);
+  await assert.rejects(CalendarClient.connect({ baseUrl, token, openBrowser: () => assert.fail("OAuth was opened") }),
+    isError("SELECTIVE_OAUTH_UNSUPPORTED"));
+});
+
 test("initial auth failure surfaces a typed error", { timeout: 3000 }, async t => {
   const { connectionId, consumerId } = fixture;
   const path = `/v1/connections/${connectionId}/consumers/${consumerId}/stream`;

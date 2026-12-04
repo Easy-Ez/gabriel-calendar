@@ -157,6 +157,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   let exchanges = 0;
   let refreshes = 0;
   let oauthChallenge = "";
+  let requestedScopes: string[] = [];
   let grantRefresh = true;
   let grantFullScope = true;
   let grantOptionalScopes = true;
@@ -204,8 +205,8 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
           return send({
             access_token: access, expires_in: 20,
             ...(grantRefresh ? { refresh_token: refresh } : {}),
-            ...(!grantFullScope ? { scope: requiredScopes[0] } :
-              grantOptionalScopes ? {} : { scope: ["openid", ...requiredScopes].join(" ") }),
+            scope: !grantFullScope ? requiredScopes[0] :
+              (grantOptionalScopes ? requestedScopes : ["openid", ...requiredScopes]).join(" "),
           });
         }
         refreshes++;
@@ -506,17 +507,22 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert(overviewHtml.includes('id="copy-code"'));
   assert(!overviewHtml.includes('action="/admin/token/reveal"'));
 
-  async function begin() {
-    const { sessionId, authorizationUrl, sessionCredential } =
-      await json(await request("/v1/connect-sessions", teamToken, "POST"), 201);
+  async function consentSession(response: Response, expected: string[], incremental = false) {
+    const { sessionId, authorizationUrl, sessionCredential, requestedFeatures } = await json(response, 201);
     const auth = new URL(authorizationUrl);
     assert.equal(auth.searchParams.get("access_type"), "offline");
     assert.equal(auth.searchParams.get("prompt"), "select_account consent");
     assert.equal(auth.searchParams.get("code_challenge_method"), "S256");
-    assert.deepEqual(auth.searchParams.get("scope")?.split(" "), ["openid", ...requiredScopes, freeBusyScope, roomsScope]);
+    requestedScopes = auth.searchParams.get("scope")!.split(" ");
+    assert.deepEqual(requestedScopes, ["openid", ...requiredScopes, ...expected]);
+    assert.equal(auth.searchParams.get("include_granted_scopes"), incremental ? "true" : null);
     oauthChallenge = auth.searchParams.get("code_challenge")!;
-    return { credential: sessionCredential as string, path: "/v1/connect-sessions/" + sessionId, callback: base + callbackPath + "?" +
+    return { credential: sessionCredential as string, requestedFeatures, path: "/v1/connect-sessions/" + sessionId, callback: base + callbackPath + "?" +
       new URLSearchParams({ code, state: auth.searchParams.get("state")! }) };
+  }
+
+  async function begin() {
+    return consentSession(await request("/v1/connect-sessions", teamToken, "POST"), [freeBusyScope, roomsScope]);
   }
 
   async function enroll() {
@@ -1120,6 +1126,39 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   await scopeError(request(path + "/freebusy", reader.credential, "POST", busyQuery), freeBusyScope);
   assert.equal(directoryCalls, calls);
   grantOptionalScopes = true;
+  const upgradePath = path + "/authorize-features";
+  assert.equal((await request(upgradePath, teamToken, "POST", { features: ["rooms"] })).status, 401);
+  assert.equal((await request(upgradePath, reader.credential, "POST", { features: [] })).status, 400);
+  assert.equal((await request("/v1/connect-sessions", teamToken, "POST", { features: [roomsScope] })).status, 400);
+  const wrongAccount = await consentSession(
+    await request(upgradePath, reader.credential, "POST", { features: ["rooms"] }), [roomsScope], true);
+  authorizedCalendar = visitorCalendar;
+  authorizedSubject = "synthetic-visitor";
+  assert.equal((await fetch(wrongAccount.callback)).status, 403);
+  authorizedCalendar = calendar;
+  authorizedSubject = organizerSubject;
+  const roomsUpgrade = await consentSession(
+    await request(upgradePath, reader.credential, "POST", { features: ["rooms"] }), [roomsScope], true);
+  assert.deepEqual(roomsUpgrade.requestedFeatures, ["rooms"]);
+  assert.equal((await fetch(roomsUpgrade.callback)).status, 200);
+  assert.equal((await json(await request(roomsUpgrade.path, roomsUpgrade.credential))).connectionId, connectionId);
+  assert.equal((await request(roomsUpgrade.path + "/consumer", roomsUpgrade.credential, "POST")).status, 404);
+  assert.deepEqual((await json(await request(path, reader.credential))).capabilities, [...capabilities.slice(0, 5), "rooms.read"]);
+  const narrow = await consentSession(await request("/v1/connect-sessions", teamToken, "POST", { features: [] }), []);
+  assert.deepEqual(narrow.requestedFeatures, []);
+  assert.equal((await fetch(narrow.callback)).status, 200);
+  assert.equal((await json(await request(narrow.path + "/consumer", narrow.credential, "POST"), 201)).connectionId, connectionId);
+  assert.deepEqual((await json(await request(path, reader.credential))).capabilities, [...capabilities.slice(0, 5), "rooms.read"]);
+  const declinedUpgrade = await consentSession(
+    await request(upgradePath, reader.credential, "POST", { features: ["freebusy"] }), [freeBusyScope, roomsScope], true);
+  grantOptionalScopes = false;
+  assert.equal((await fetch(declinedUpgrade.callback)).status, 403);
+  assert.deepEqual((await json(await request(path, reader.credential))).capabilities, [...capabilities.slice(0, 5), "rooms.read"]);
+  grantOptionalScopes = true;
+  const freeBusyUpgrade = await consentSession(
+    await request(upgradePath, reader.credential, "POST", { features: ["freebusy"] }), [freeBusyScope, roomsScope], true);
+  assert.equal((await fetch(freeBusyUpgrade.callback)).status, 200);
+  assert.deepEqual((await json(await request(path, reader.credential))).capabilities, capabilities);
   assert.deepEqual(await setupState(), initialTiming);
   const remainingRsvp = path + "/calendars/" + encodeURIComponent(calendar) + "/events/anotherinvite/rsvp";
   for (const status of ["accepted", "declined"]) {
