@@ -2,13 +2,19 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  CalendarError, calendarPattern, credentialPattern, decodeEvent, decodeNotification, eventPattern,
-  matches, object, requireValid, uuid, validatedUrl, validateManagement, validateRsvp,
+  CalendarError, calendarPattern, credentialPattern, decodeBuilding, decodeEvent, decodeFreeBusy, decodeNotification,
+  decodeRoom, eventPattern, matches, object, requireValid, scopePattern, uuid, validatedUrl, validateManagement, validateRsvp,
 } from "./wire.js";
-import type { CalendarEvent, CalendarNotification, CalendarType, EventRef, Notification, ProviderGap, Rsvp } from "./wire.js";
+import type {
+  Building, CalendarEvent, CalendarNotification, CalendarType, EventRef, FreeBusyQuery, FreeBusyResult, Notification,
+  ProviderGap, Room, Rsvp,
+} from "./wire.js";
 
 export { CalendarError, decodeNotification } from "./wire.js";
-export type { CalendarEvent, CalendarNotification, EventRef, EventTime, Notification, ProviderGap, Rsvp } from "./wire.js";
+export type {
+  Building, BusyPeriod, CalendarBusy, CalendarEvent, CalendarNotification, EventRef, EventTime, FreeBusyError,
+  FreeBusyQuery, FreeBusyResult, Notification, ProviderGap, Room, Rsvp,
+} from "./wire.js";
 
 type Credential = () => string | Promise<string>;
 export interface ClientOptions {
@@ -27,7 +33,11 @@ export interface ConnectOptions {
 }
 export interface InvitationQuery { calendarId?: string; pageCursor?: string; limit?: number }
 export interface InvitationPage { events: CalendarEvent[]; nextPageCursor?: string }
-export interface CreateEventInput { title: string; start: string; end: string; showAs?: "busy" | "free"; guests?: string[] }
+export interface CreateEventInput {
+  title: string; start: string; end: string; showAs?: "busy" | "free"; guests?: string[];
+  /** Room resource emails from `rooms.list()`, added as resource attendees. */
+  rooms?: string[];
+}
 export interface CreateEventOptions { idempotencyKey: string; notifyGuests?: boolean }
 export interface UpdateEventPatch { title?: string; start?: string; end?: string }
 export interface ManageEventOptions { ifMatch: string; notifyGuests?: boolean }
@@ -53,11 +63,14 @@ async function authorization(getCredential: Credential) {
 }
 
 function responseError(payload: unknown, status: number, id: unknown, retry: unknown) {
-  const error = (payload as { error?: { code?: unknown } } | null)?.error;
+  const error = (payload as { error?: { code?: unknown; missingScopes?: unknown } } | null)?.error;
   const code = matches(error?.code, /^[A-Z_]{1,64}$/) ? error.code : "HTTP_ERROR";
   const seconds = typeof retry === "number" && Number.isInteger(retry) && retry > 0
     ? Math.min(3600, retry) : undefined;
-  return new CalendarError(code, status, matches(id, uuid) ? id : undefined, seconds);
+  const scopes = error?.missingScopes;
+  const missingScopes = Array.isArray(scopes) && scopes.length >= 1 && scopes.length <= 10 &&
+    scopes.every(scope => matches(scope, scopePattern)) ? scopes as string[] : undefined;
+  return new CalendarError(code, status, matches(id, uuid) ? id : undefined, seconds, missingScopes);
 }
 
 async function checkedResponse(response: Response) {
@@ -212,6 +225,33 @@ export class CalendarClient {
     rsvp: (ref: EventRef, status: Rsvp, options?: { ifMatch?: string }) => this.rsvp(ref, status, options?.ifMatch),
   };
 
+  /** The Google Workspace room directory. Requires the `rooms.read` capability. */
+  readonly rooms = {
+    list: async (): Promise<Room[]> => {
+      const result = object(await request(this.base, `${this.path}/rooms`, this.credential));
+      requireValid(Array.isArray(result.rooms));
+      return result.rooms.map(decodeRoom);
+    },
+    listBuildings: async (): Promise<Building[]> => {
+      const result = object(await request(this.base, `${this.path}/buildings`, this.credential));
+      requireValid(Array.isArray(result.buildings));
+      return result.buildings.map(decodeBuilding);
+    },
+  };
+
+  /** Busy periods of your own, coworker and room calendars. Requires the `freebusy.read` capability. */
+  readonly freebusy = {
+    query: async (query: FreeBusyQuery): Promise<FreeBusyResult> => {
+      requireValid(query && typeof query.timeMin === "string" && typeof query.timeMax === "string" &&
+        Array.isArray(query.calendars) && query.calendars.length >= 1 && query.calendars.length <= 50 &&
+        query.calendars.every(id => matches(id, calendarPattern)), "INVALID_ARGUMENT");
+      const { timeMin, timeMax, calendars } = query;
+      return decodeFreeBusy(await request(this.base, `${this.path}/freebusy`, this.credential, {
+        method: "POST", body: { timeMin, timeMax, calendars },
+      }));
+    },
+  };
+
   constructor(options: ClientOptions) {
     this.base = validatedUrl(options.baseUrl, true).origin;
     requireValid(matches(options.connectionId, uuid) && matches(options.consumerId, uuid) &&
@@ -287,6 +327,8 @@ export class CalendarClient {
       (input.showAs === undefined || input.showAs === "busy" || input.showAs === "free") &&
       (input.guests === undefined || (Array.isArray(input.guests) && input.guests.length <= 12 &&
         input.guests.every(email => typeof email === "string"))) &&
+      (input.rooms === undefined || (Array.isArray(input.rooms) && input.rooms.length <= 4 &&
+        input.rooms.every(email => typeof email === "string"))) &&
       (options.notifyGuests === undefined || typeof options.notifyGuests === "boolean") &&
       (!input.guests?.length || options.notifyGuests !== undefined), "INVALID_ARGUMENT");
     const path = `${this.path}/calendars/${encodeURIComponent(calendarId)}/events`;

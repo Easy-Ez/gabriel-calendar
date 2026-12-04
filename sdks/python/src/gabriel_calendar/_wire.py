@@ -16,6 +16,7 @@ CREDENTIAL = re.compile(r"[A-Za-z0-9_-]{43}")
 CALENDAR_ID = re.compile(r"(?!\.{1,2}$)[A-Za-z0-9_@.+#-]{1,512}")
 EVENT_ID = re.compile(r"[A-Za-z0-9_-]{1,1024}")
 VERSION = re.compile(r'"[\x21\x23-\x7e]{1,256}"')
+SCOPE = re.compile(r"https://www\.googleapis\.com/auth/[a-z.]{1,128}")
 _CURSOR = re.compile(r"[1-9]\d{0,18}\.[A-Za-z0-9_-]{43}", re.ASCII)
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
 _DATE_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", re.ASCII)
@@ -27,15 +28,18 @@ _FIELDS = {
 
 
 class CalendarError(Exception):
+    """``missing_scopes`` lists the Google OAuth scopes to reauthorize with after ``INSUFFICIENT_SCOPE``."""
+
     def __init__(
         self, code: str, status: int | None = None, request_id: str | None = None,
-        retry_after: int | None = None,
+        retry_after: int | None = None, missing_scopes: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__(code)
         self.code = code
         self.status = status
         self.request_id = request_id
         self.retry_after = retry_after
+        self.missing_scopes = missing_scopes
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,50 @@ class Notification:
     ref: EventRef | None = None
     event: CalendarEvent | None = None
     reason: str | None = None
+
+
+@dataclass(frozen=True)
+class Room:
+    email: str
+    name: str
+    building_id: str | None = None
+    floor_name: str | None = None
+    capacity: int | None = None
+    resource_type: str | None = None
+    category: str | None = None
+    features: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Building:
+    id: str
+    name: str
+    floor_names: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BusyPeriod:
+    start: str
+    end: str
+
+
+@dataclass(frozen=True)
+class FreeBusyError:
+    domain: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class CalendarBusy:
+    busy: tuple[BusyPeriod, ...]
+    errors: tuple[FreeBusyError, ...] = ()
+
+
+@dataclass(frozen=True)
+class FreeBusyResult:
+    time_min: str
+    time_max: str
+    calendars: dict[str, CalendarBusy]
 
 
 def require(condition: object, code: str = "INVALID_RESPONSE") -> None:
@@ -142,6 +190,61 @@ def decode_event(value: Any) -> CalendarEvent:
         item.get("location"), item.get("myResponse"), item.get("recurringEventId"),
         _decode_time(item["originalStartTime"]) if "originalStartTime" in item else None,
     )
+
+
+def _text(value: Any, maximum: int) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= maximum
+
+
+def _optional_text(item: dict[str, Any], field: str) -> str | None:
+    require(field not in item or _text(item[field], 8192))
+    return item.get(field)
+
+
+def decode_room(value: Any) -> Room:
+    item = object_value(value)
+    capacity = item.get("capacity")
+    features = item.get("features")
+    require(matches(item.get("email"), CALENDAR_ID) and _text(item.get("name"), 8192)
+            and (capacity is None or type(capacity) is int and capacity >= 0)
+            and isinstance(features, list) and all(isinstance(feature, str) and len(feature) <= 8192 for feature in features))
+    return Room(
+        item["email"], item["name"], _optional_text(item, "buildingId"), _optional_text(item, "floorName"), capacity,
+        _optional_text(item, "resourceType"), _optional_text(item, "category"), tuple(features),
+    )
+
+
+def decode_building(value: Any) -> Building:
+    item = object_value(value)
+    floors = item.get("floorNames")
+    require(_text(item.get("id"), 1024) and _text(item.get("name"), 8192) and isinstance(floors, list)
+            and all(isinstance(floor, str) and len(floor) <= 8192 for floor in floors))
+    return Building(item["id"], item["name"], tuple(floors))
+
+
+def _decode_busy(value: Any) -> CalendarBusy:
+    item = object_value(value)
+    busy = item.get("busy")
+    errors = item.get("errors", [])
+    require(isinstance(busy, list) and isinstance(errors, list))
+    periods = []
+    for period in map(object_value, busy):
+        require(_valid_date_time(period.get("start")) and _valid_date_time(period.get("end")))
+        periods.append(BusyPeriod(period["start"], period["end"]))
+    failures = []
+    for error in map(object_value, errors):
+        require(_text(error.get("domain"), 128) and _text(error.get("reason"), 128))
+        failures.append(FreeBusyError(error["domain"], error["reason"]))
+    return CalendarBusy(tuple(periods), tuple(failures))
+
+
+def decode_free_busy(value: Any) -> FreeBusyResult:
+    item = object_value(value)
+    require(_valid_date_time(item.get("timeMin")) and _valid_date_time(item.get("timeMax")))
+    calendars = object_value(item.get("calendars"))
+    require(all(_text(calendar, 1024) for calendar in calendars))
+    return FreeBusyResult(item["timeMin"], item["timeMax"],
+                          {calendar: _decode_busy(entry) for calendar, entry in calendars.items()})
 
 
 def decode_notification(value: Any, connection_id: str | None = None) -> Notification:

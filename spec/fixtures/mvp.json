@@ -640,5 +640,226 @@
   "updateInput": {
     "start": "2030-01-02T12:15:00Z",
     "end": "2030-01-02T12:30:00Z"
-  }
+  },
+  "rooms": [
+    {
+      "email": "c_synthetic01@resource.calendar.google.com",
+      "name": "Synthetic Room",
+      "buildingId": "synthetic-building",
+      "floorName": "7",
+      "capacity": 8,
+      "resourceType": "Meeting room",
+      "category": "CONFERENCE_ROOM",
+      "features": [
+        "Display"
+      ]
+    },
+    {
+      "email": "c_synthetic02@resource.calendar.google.com",
+      "name": "Synthetic Booth",
+      "features": []
+    }
+  ],
+  "buildings": [
+    {
+      "id": "synthetic-building",
+      "name": "Synthetic Tower",
+      "floorNames": [
+        "6",
+        "7"
+      ]
+    }
+  ],
+  "freeBusyQuery": {
+    "timeMin": "2030-01-03T09:00:00+08:00",
+    "timeMax": "2030-01-03T18:00:00+08:00",
+    "calendars": [
+      "primary",
+      "colleague@example.invalid",
+      "c_synthetic01@resource.calendar.google.com"
+    ]
+  },
+  "freeBusy": {
+    "timeMin": "2030-01-03T01:00:00.000Z",
+    "timeMax": "2030-01-03T10:00:00.000Z",
+    "calendars": {
+      "primary": {
+        "busy": [
+          {
+            "start": "2030-01-03T02:00:00Z",
+            "end": "2030-01-03T03:00:00Z"
+          }
+        ]
+      },
+      "colleague@example.invalid": {
+        "busy": [],
+        "errors": [
+          {
+            "domain": "global",
+            "reason": "notFound"
+          }
+        ]
+      },
+      "c_synthetic01@resource.calendar.google.com": {
+        "busy": [
+          {
+            "start": "2030-01-03T06:00:00Z",
+            "end": "2030-01-03T07:00:00Z"
+          }
+        ]
+      }
+    }
+  },
+  "roomCreateInput": {
+    "title": "Synthetic room booking",
+    "start": "2030-01-03T12:00:00+08:00",
+    "end": "2030-01-03T13:00:00+08:00",
+    "rooms": [
+      "c_synthetic01@resource.calendar.google.com"
+    ]
+  },
+  "roomCreateKey": "synthetic-room-01",
+  "featureSteps": [
+    {
+      "method": "GET",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/rooms",
+      "status": 200,
+      "payload": {
+        "rooms": [
+          {
+            "email": "c_synthetic01@resource.calendar.google.com",
+            "name": "Synthetic Room",
+            "buildingId": "synthetic-building",
+            "floorName": "7",
+            "capacity": 8,
+            "resourceType": "Meeting room",
+            "category": "CONFERENCE_ROOM",
+            "features": [
+              "Display"
+            ]
+          },
+          {
+            "email": "c_synthetic02@resource.calendar.google.com",
+            "name": "Synthetic Booth",
+            "features": []
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/buildings",
+      "status": 200,
+      "payload": {
+        "buildings": [
+          {
+            "id": "synthetic-building",
+            "name": "Synthetic Tower",
+            "floorNames": [
+              "6",
+              "7"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/freebusy",
+      "status": 200,
+      "body": {
+        "timeMin": "2030-01-03T09:00:00+08:00",
+        "timeMax": "2030-01-03T18:00:00+08:00",
+        "calendars": [
+          "primary",
+          "colleague@example.invalid",
+          "c_synthetic01@resource.calendar.google.com"
+        ]
+      },
+      "payload": {
+        "timeMin": "2030-01-03T01:00:00.000Z",
+        "timeMax": "2030-01-03T10:00:00.000Z",
+        "calendars": {
+          "primary": {
+            "busy": [
+              {
+                "start": "2030-01-03T02:00:00Z",
+                "end": "2030-01-03T03:00:00Z"
+              }
+            ]
+          },
+          "colleague@example.invalid": {
+            "busy": [],
+            "errors": [
+              {
+                "domain": "global",
+                "reason": "notFound"
+              }
+            ]
+          },
+          "c_synthetic01@resource.calendar.google.com": {
+            "busy": [
+              {
+                "start": "2030-01-03T06:00:00Z",
+                "end": "2030-01-03T07:00:00Z"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/freebusy",
+      "status": 403,
+      "body": {
+        "timeMin": "2030-01-03T09:00:00+08:00",
+        "timeMax": "2030-01-03T18:00:00+08:00",
+        "calendars": [
+          "primary",
+          "colleague@example.invalid",
+          "c_synthetic01@resource.calendar.google.com"
+        ]
+      },
+      "payload": {
+        "error": {
+          "code": "INSUFFICIENT_SCOPE",
+          "message": "Synthetic error",
+          "missingScopes": [
+            "https://www.googleapis.com/auth/calendar.freebusy"
+          ]
+        },
+        "requestId": "10000000-0000-4000-8000-000000000004"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/calendars/primary/events",
+      "idempotencyKey": "synthetic-room-01",
+      "status": 201,
+      "body": {
+        "title": "Synthetic room booking",
+        "start": "2030-01-03T12:00:00+08:00",
+        "end": "2030-01-03T13:00:00+08:00",
+        "rooms": [
+          "c_synthetic01@resource.calendar.google.com"
+        ]
+      },
+      "payload": {
+        "ref": {
+          "calendarId": "guest@example.invalid",
+          "eventId": "syntheticroom"
+        },
+        "status": "confirmed",
+        "version": "\"room\"",
+        "title": "Synthetic room booking",
+        "start": {
+          "dateTime": "2030-01-03T04:00:00.000Z"
+        },
+        "end": {
+          "dateTime": "2030-01-03T05:00:00.000Z"
+        }
+      }
+    }
+  ]
 }

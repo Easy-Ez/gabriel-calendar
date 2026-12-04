@@ -215,3 +215,32 @@ class Conformance(unittest.IsolatedAsyncioTestCase):
                 blocked.set()
                 await drained
             self.assertEqual(processed, ["invitation.received"])
+
+    async def test_rooms_and_free_busy(self):
+        with harness(self, FIXTURE["featureSteps"]) as (base, _, grant):
+            client = CalendarClient(base_url=base, connection_id=FIXTURE["connectionId"],
+                                    consumer_id=FIXTURE["consumerId"], get_credential=lambda: grant)
+            rooms = await client.rooms.list()
+            self.assertEqual([room.email for room in rooms], [room["email"] for room in FIXTURE["rooms"]])
+            self.assertEqual((rooms[0].floor_name, rooms[0].capacity, rooms[0].category, rooms[0].features),
+                             ("7", 8, "CONFERENCE_ROOM", ("Display",)))
+            self.assertEqual(rooms[1].building_id, None)
+            [building] = await client.rooms.list_buildings()
+            self.assertEqual((building.id, building.floor_names), ("synthetic-building", ("6", "7")))
+            query = FIXTURE["freeBusyQuery"]
+            options = dict(time_min=query["timeMin"], time_max=query["timeMax"])
+            with self.assertRaisesRegex(CalendarError, "INVALID_ARGUMENT"):
+                await client.freebusy.query(**options, calendars=[])
+            result = await client.freebusy.query(**options, calendars=query["calendars"])
+            self.assertEqual(result.time_min, FIXTURE["freeBusy"]["timeMin"])
+            self.assertEqual(list(result.calendars), query["calendars"])
+            self.assertEqual(result.calendars["primary"].busy[0].end, "2030-01-03T03:00:00Z")
+            self.assertEqual(result.calendars["colleague@example.invalid"].errors[0].reason, "notFound")
+            with self.assertRaisesRegex(CalendarError, "INSUFFICIENT_SCOPE") as failure:
+                await client.freebusy.query(**options, calendars=query["calendars"])
+            self.assertEqual(failure.exception.status, 403)
+            self.assertEqual(failure.exception.missing_scopes, ("https://www.googleapis.com/auth/calendar.freebusy",))
+            raw = FIXTURE["roomCreateInput"]
+            booked = await client.events.create("primary", title=raw["title"], start=raw["start"], end=raw["end"],
+                                                rooms=raw["rooms"], idempotency_key=FIXTURE["roomCreateKey"])
+            self.assertEqual(booked.ref.event_id, "syntheticroom")

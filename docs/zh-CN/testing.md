@@ -2,7 +2,7 @@
 
 ## Google Cloud 配置
 
-在一个测试项目启用 Google Calendar API，配置 OAuth 同意界面，将需要授权的账号加入测试用户，再创建 Web application 类型的 OAuth 客户端。首次授权后，服务会自动绑定 Google 返回的主日历。部署时用真实 HTTPS 域名替换下表的示例域名。两处都使用同一个 `PUBLIC_BASE_URL`，且都不加尾部斜杠。
+在一个测试项目启用 Google Calendar API 和 Admin SDK API（会议室目录用），配置 OAuth 同意界面，将需要授权的账号加入测试用户，再创建 Web application 类型的 OAuth 客户端。首次授权后，服务会自动绑定 Google 返回的主日历。部署时用真实 HTTPS 域名替换下表的示例域名。两处都使用同一个 `PUBLIC_BASE_URL`，且都不加尾部斜杠。
 
 | 用途 | 使用示例域名时的完整 URL |
 | --- | --- |
@@ -10,7 +10,7 @@
 | 服务通过 `events.watch` 向 Google 注册的 Webhook | `https://calendar.example.invalid/v1/google/webhook` |
 | 服务健康检查 | `https://calendar.example.invalid/healthz` |
 
-Google 需要能通过公开信任的 TLS 证书访问 Webhook。OAuth 请求使用 `openid`、`calendar.calendarlist.readonly` 和 `calendar.events.owned`，并请求离线授权。服务通过 Google UserInfo 取得稳定的账号 `sub`，再绑定该账号拥有的主日历。Google 对 External / Testing 应用签发的 Calendar refresh token 通常在七天后到期，届时可为同一个连接重新授权。 [Google Web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server) · [OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect) · [授权有效期](https://developers.google.com/identity/protocols/oauth2#expiration) · [Google Calendar Webhook](https://developers.google.com/workspace/calendar/api/guides/push)
+Google 需要能通过公开信任的 TLS 证书访问 Webhook。OAuth 请求使用 `openid`、`calendar.calendarlist.readonly`、`calendar.events.owned`、`calendar.freebusy` 和 `admin.directory.resource.calendar.readonly`，并请求离线授权。前两个 Calendar 范围是连接的必需项；后两个用户可以在粒度同意页上不勾选，连接照常建立，只是查忙闲或会议室时返回 `INSUFFICIENT_SCOPE`。服务通过 Google UserInfo 取得稳定的账号 `sub`，再绑定该账号拥有的主日历。Google 对 External / Testing 应用签发的 Calendar refresh token 通常在七天后到期，届时可为同一个连接重新授权。 [Google Web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server) · [OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect) · [授权有效期](https://developers.google.com/identity/protocols/oauth2#expiration) · [Google Calendar Webhook](https://developers.google.com/workspace/calendar/api/guides/push)
 
 ## 运行时配置
 
@@ -38,9 +38,9 @@ Google 需要能通过公开信任的 TLS 证书访问 Webhook。OAuth 请求使
 
 ### 写入范围与升级
 
-同一个 consumer 可以收通知、回复自己的邀请、创建单次会议，以及改期或取消自己组织的单次会议。创建、改期和取消带来宾的会议时，调用方须显式传 `notifyGuests` / `notify_guests`。例如，把自己组织的会议改到下午三点时，传 `true` 请求 Google 通知来宾，传 `false` 请求 Google 跳过通知。
+同一个 consumer 可以收通知、回复自己的邀请、创建单次会议（可带会议室），以及改期或取消自己组织的单次会议，并在授权了对应范围时读取会议室目录、查询忙闲。创建、改期和取消带来宾的会议时，调用方须显式传 `notifyGuests` / `notify_guests`。例如，把自己组织的会议改到下午三点时，传 `true` 请求 Google 通知来宾，传 `false` 请求 Google 跳过通知。
 
-升级时先运行数据库迁移，并同时更新服务端和 SDK。迁移保留已有日历连接及有效 consumer grant。旧流程建立的连接要改用共享码重新接入时，先在管理页解除旧绑定，再用同一个 Google 账号授权。部署可移除旧的逐人项目凭据配置。[HTTP 契约](../../spec/api.md#http-endpoints)
+升级时先运行数据库迁移，并同时更新服务端和 SDK。迁移保留已有日历连接及有效 consumer grant。迁移前建立的连接没有记录会议室和忙闲范围，用同一个 Google 账号重新授权一次即可启用；连接 ID 和 consumer 保持不变。旧流程建立的连接要改用共享码重新接入时，先在管理页解除旧绑定，再用同一个 Google 账号授权。部署可移除旧的逐人项目凭据配置。[HTTP 契约](../../spec/api.md#http-endpoints)
 
 ## 模拟验证与部署步骤
 

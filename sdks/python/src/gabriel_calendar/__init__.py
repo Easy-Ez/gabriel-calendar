@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import codecs
 import inspect
 import json
@@ -18,14 +19,16 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from ._wire import (
-    CALENDAR_ID, CREDENTIAL, EVENT_ID, RSVP_STATUSES, UUID, VERSION,
-    CalendarError, CalendarEvent, EventRef, EventTime, Notification, Rsvp, decode_event,
-    decode_notification, matches, object_value, require, validated_url,
+    CALENDAR_ID, CREDENTIAL, EVENT_ID, RSVP_STATUSES, SCOPE, UUID, VERSION,
+    Building, BusyPeriod, CalendarBusy, CalendarError, CalendarEvent, EventRef, EventTime, FreeBusyError,
+    FreeBusyResult, Notification, Room, Rsvp, decode_building, decode_event, decode_free_busy,
+    decode_notification, decode_room, matches, object_value, require, validated_url,
 )
 
 __all__ = [
-    "CalendarClient", "CalendarError", "CalendarEvent", "EventRef", "EventTime",
-    "Grant", "InvitationPage", "LifecycleEvent", "Notification", "Rsvp", "decode_notification",
+    "Building", "BusyPeriod", "CalendarBusy", "CalendarClient", "CalendarError", "CalendarEvent", "EventRef",
+    "EventTime", "FreeBusyError", "FreeBusyResult", "Grant", "InvitationPage", "LifecycleEvent", "Notification",
+    "Room", "Rsvp", "decode_notification",
 ]
 
 Credential = Callable[[], str | Awaitable[str]]
@@ -77,10 +80,13 @@ async def _authorization(get_credential: Credential) -> str:
 def _response_error(payload: Any, status: int, request_id: Any, retry: Any) -> CalendarError:
     error = payload.get("error") if isinstance(payload, dict) else None
     code = error.get("code") if isinstance(error, dict) else None
+    scopes = error.get("missingScopes") if isinstance(error, dict) else None
     return CalendarError(
         code if matches(code, re.compile(r"[A-Z_]{1,64}")) else "HTTP_ERROR", status,
         request_id if matches(request_id, UUID) else None,
         min(3600, retry) if type(retry) is int and retry > 0 else None,
+        tuple(scopes) if isinstance(scopes, list) and 1 <= len(scopes) <= 10
+        and all(matches(scope, SCOPE) for scope in scopes) else None,
     )
 
 
@@ -226,14 +232,17 @@ class _Events:
     async def create(
         self, calendar_id: str, *, title: str, start: str, end: str, idempotency_key: str,
         show_as: Literal["busy", "free"] | None = None,
-        guests: list[str] | None = None, notify_guests: bool | None = None,
+        guests: list[str] | None = None, notify_guests: bool | None = None, rooms: list[str] | None = None,
     ) -> CalendarEvent:
+        """``rooms`` takes room resource emails from ``rooms.list()`` and adds them as resource attendees."""
         require(
             matches(calendar_id, CALENDAR_ID) and matches(idempotency_key, re.compile(r"[A-Za-z0-9_-]{1,128}"))
             and all(isinstance(value, str) for value in (title, start, end))
             and (show_as is None or show_as in ("busy", "free"))
             and (guests is None or (isinstance(guests, list) and len(guests) <= 12
                                    and all(isinstance(guest, str) for guest in guests)))
+            and (rooms is None or (isinstance(rooms, list) and len(rooms) <= 4
+                                  and all(isinstance(room, str) for room in rooms)))
             and (notify_guests is None or type(notify_guests) is bool)
             and (not guests or notify_guests is not None), "INVALID_ARGUMENT",
         )
@@ -245,6 +254,8 @@ class _Events:
             body["guests"] = guests
         if notify_guests is not None:
             body["notifyGuests"] = notify_guests
+        if rooms is not None:
+            body["rooms"] = rooms
         event = decode_event(await _request(
             self._client._base, path, self._client._credential, method="POST", body=body, idempotency_key=idempotency_key,
         ))
@@ -302,6 +313,43 @@ class _Events:
         return event
 
 
+class _Rooms:
+    """The Google Workspace room directory. Requires the ``rooms.read`` capability."""
+
+    def __init__(self, client: CalendarClient) -> None:
+        self._client = client
+
+    async def list(self) -> builtins.list[Room]:
+        result = object_value(await _request(self._client._base, f"{self._client._path}/rooms", self._client._credential))
+        rooms = result.get("rooms")
+        require(isinstance(rooms, list))
+        return [decode_room(room) for room in rooms]
+
+    async def list_buildings(self) -> builtins.list[Building]:
+        result = object_value(await _request(
+            self._client._base, f"{self._client._path}/buildings", self._client._credential,
+        ))
+        buildings = result.get("buildings")
+        require(isinstance(buildings, list))
+        return [decode_building(building) for building in buildings]
+
+
+class _FreeBusy:
+    """Busy periods of your own, coworker and room calendars. Requires the ``freebusy.read`` capability."""
+
+    def __init__(self, client: CalendarClient) -> None:
+        self._client = client
+
+    async def query(self, *, time_min: str, time_max: str, calendars: list[str]) -> FreeBusyResult:
+        require(isinstance(time_min, str) and isinstance(time_max, str) and isinstance(calendars, list)
+                and 1 <= len(calendars) <= 50 and all(matches(calendar, CALENDAR_ID) for calendar in calendars),
+                "INVALID_ARGUMENT")
+        return decode_free_busy(await _request(
+            self._client._base, f"{self._client._path}/freebusy", self._client._credential, method="POST",
+            body={"timeMin": time_min, "timeMax": time_max, "calendars": calendars},
+        ))
+
+
 class CalendarClient:
     def __init__(self, *, base_url: str, connection_id: str, consumer_id: str, get_credential: Credential) -> None:
         self._base = validated_url(base_url, origin_only=True)
@@ -312,6 +360,8 @@ class CalendarClient:
         self._path = f"/v1/connections/{connection_id}"
         self._reader = f"{self._path}/consumers/{consumer_id}"
         self.events = _Events(self)
+        self.rooms = _Rooms(self)
+        self.freebusy = _FreeBusy(self)
         self._handlers: dict[str, list[Handler]] = {}
         self._processed: set[str] = set()
         self._processed_order: deque[str] = deque()

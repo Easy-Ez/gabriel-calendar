@@ -145,6 +145,7 @@ Periodic sync covers missed Google callbacks. On reconnect, the same consumer re
 - **Invitation workflows.** Listen for new invitations, list invitations that need a reply, and set your own RSVP to accepted, tentative, or declined.
 - **Durable delivery.** The SDK reconnects and resumes from the last acknowledged notification. It acknowledges a notification after its handlers succeed.
 - **Event writes.** Once connected, create single timed events with an idempotency key or update and cancel events you organize using their current version. Pass `notifyGuests` or `notify_guests` explicitly when guests are involved.
+- **Rooms and availability.** List your Google Workspace organization's meeting rooms, check when you, coworkers and rooms are busy, and book a room by adding it to an event you create.
 
 ## Service and development
 

@@ -1,15 +1,22 @@
 import { ApiError, calendarId, callbackPath, digest, eventId, record, retryAfter, text, webhookPath } from "./core.js";
 import type { Settings } from "./core.js";
 
-const scopes = [
+const requiredScopes = [
   "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
   "https://www.googleapis.com/auth/calendar.events.owned",
 ];
+/** Scopes the consent screen lets the user decline without failing the connection. */
+export const optionalScopes = {
+  freebusy: "https://www.googleapis.com/auth/calendar.freebusy",
+  rooms: "https://www.googleapis.com/auth/admin.directory.resource.calendar.readonly",
+} as const;
+export type Feature = keyof typeof optionalScopes;
+const scopes = [...requiredScopes, ...Object.values(optionalScopes)];
 export const watchTtl = 86400;
 export const responses = ["accepted", "tentative", "declined"] as const;
 export type Rsvp = typeof responses[number];
 export type CreateEvent = { title: string; start: string; end: string; showAs: "busy" | "free";
-  invitation?: { guests: string[]; notify: boolean } };
+  invitation?: { guests: string[]; notify: boolean }; rooms?: string[] };
 export type UpdateEvent = { title?: string; time?: { start: string; end: string } };
 type ResponseStatus = Rsvp | "needsAction";
 export type EventTime = { date: string; timeZone?: string } | { dateTime: string; timeZone?: string };
@@ -27,6 +34,13 @@ export interface CalendarEvent {
   originalStartTime?: EventTime;
 }
 export type GoogleWrite = { event: CalendarEvent; googleConfirmedAt?: number };
+export type FreeBusyQuery = { timeMin: string; timeMax: string; calendars: string[] };
+export interface Room {
+  email: string; name: string; buildingId?: string; floorName?: string; capacity?: number;
+  resourceType?: string; category?: string; features: string[];
+}
+export interface Building { id: string; name: string; floorNames: string[] }
+type BusyCalendar = { busy: { start: string; end: string }[]; errors?: { domain: string; reason: string }[] };
 type EventCopy = { event: CalendarEvent; iCalUid?: string };
 const copyFields = "id,iCalUID,status,summary,start,end";
 export interface Observed {
@@ -106,14 +120,26 @@ export function createInput(input: Record<string, unknown>): CreateEvent {
   const notify = guestNotification(input.notifyGuests);
   const guests = guestEmails(input.guests);
   if (guests.length && notify === undefined) throw new ApiError("INVALID_ARGUMENT");
-  // Preserve the fingerprint of previously created events without guests.
+  const rooms = guestEmails(input.rooms, 4);
+  if (rooms.some(room => !room.endsWith("@resource.calendar.google.com"))) throw new ApiError("INVALID_ARGUMENT");
+  // Preserve the fingerprint of previously created events without guests or rooms.
   return { title: writeTitle(input.title), ...writeRange(input), showAs,
-    ...(guests.length && notify !== undefined ? { invitation: { guests, notify } } : {}) };
+    ...(guests.length && notify !== undefined ? { invitation: { guests, notify } } : {}),
+    ...(rooms.length ? { rooms } : {}) };
 }
 
-function guestEmails(value: unknown) {
+export function freeBusyInput(input: Record<string, unknown>): FreeBusyQuery {
+  const { start, end } = writeRange({ start: input.timeMin, end: input.timeMax });
+  const { calendars } = input;
+  if (!Array.isArray(calendars) || !calendars.length || calendars.length > 50 ||
+      calendars.some(id => typeof id !== "string" || /[\x00-\x20\x7f]/.test(id) || !calendarId.test(id)) ||
+      new Set(calendars).size !== calendars.length) throw new ApiError("INVALID_ARGUMENT");
+  return { timeMin: start, timeMax: end, calendars };
+}
+
+function guestEmails(value: unknown, max = 12) {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 12) throw new ApiError("INVALID_ARGUMENT");
+  if (!Array.isArray(value) || value.length > max) throw new ApiError("INVALID_ARGUMENT");
   const seen = new Set<string>();
   return value.map(address => {
     if (!text(address, 254) || /\s/.test(address)) throw new ApiError("INVALID_ARGUMENT");
@@ -221,6 +247,7 @@ export class Google {
     token: "https://oauth2.googleapis.com/token",
     calendar: "https://www.googleapis.com/calendar/v3",
     userinfo: "https://openidconnect.googleapis.com/v1/userinfo",
+    directory: "https://admin.googleapis.com/admin/directory/v1",
   }) {}
 
   private get redirectUri() { return this.config.baseUrl + callbackPath; }
@@ -267,12 +294,13 @@ export class Google {
         typeof result.expires_in !== "number" || !Number.isFinite(result.expires_in) || result.expires_in <= 0) {
       throw malformed();
     }
-    const granted = typeof result.scope === "string" ? result.scope.split(" ") : undefined;
-    if (granted && !scopes.every(scope => granted.includes(scope))) {
+    const granted = typeof result.scope === "string" ? result.scope.split(" ") : scopes;
+    if (!requiredScopes.every(scope => granted.includes(scope))) {
       throw new GoogleError(403, "insufficient_scope");
     }
     return {
       access: result.access_token,
+      scopes: scopes.filter(scope => granted.includes(scope)),
       refresh: text(result.refresh_token, 8192) ? result.refresh_token : undefined,
       expiresAt: Date.now() + result.expires_in * 1000,
     };
@@ -415,7 +443,10 @@ export class Google {
         transparency: input.showAs === "free" ? "transparent" : "opaque",
         reminders: { useDefault: false },
         extendedProperties: { private: { gabrielCreate: marker } },
-        ...(invite && { attendees: invite.guests.map(email => ({ email })) }),
+        ...((invite || input.rooms) && { attendees: [
+          ...(invite?.guests ?? []).map(email => ({ email })),
+          ...(input.rooms ?? []).map(email => ({ email, resource: true })),
+        ] }),
       });
       const googleConfirmedAt = Date.now();
       return { event: checked(created), googleConfirmedAt };
@@ -427,6 +458,86 @@ export class Google {
         throw new ApiError("OUTCOME_UNKNOWN");
       }
     }
+  }
+
+  private async directoryPages<T>(access: string, path: string, fields: string, key: string, decode: (value: unknown) => T) {
+    const params = new URLSearchParams({ maxResults: "500", fields: `nextPageToken,${key}(${fields})` });
+    const items: T[] = [];
+    const pages = new Set<string>();
+    const deadline = AbortSignal.timeout(30_000);
+    for (let page = 0; page < 20; page++) {
+      const result = record(await this.request(`${this.endpoints.directory}/customer/my_customer/resources/${path}?${params}`,
+        { method: "GET", headers: { authorization: `Bearer ${access}` } }, deadline));
+      if (!result || (result[key] !== undefined && !Array.isArray(result[key]))) throw malformed();
+      for (const item of (result[key] as unknown[] | undefined) ?? []) items.push(decode(item));
+      if (result.nextPageToken === undefined) return items;
+      if (!text(result.nextPageToken, 8192) || pages.has(result.nextPageToken)) throw malformed();
+      pages.add(result.nextPageToken);
+      params.set("pageToken", result.nextPageToken);
+    }
+    throw malformed();
+  }
+
+  rooms(access: string): Promise<Room[]> {
+    const fields = "resourceName,resourceEmail,buildingId,floorName,capacity,resourceType,resourceCategory,featureInstances(feature(name))";
+    return this.directoryPages(access, "calendars", fields, "items", value => {
+      const item = record(value);
+      if (!item || !text(item.resourceName, 1024) || !text(item.resourceEmail, 512) || !calendarId.test(item.resourceEmail) ||
+          (item.featureInstances !== undefined && !Array.isArray(item.featureInstances)) ||
+          (item.capacity !== undefined && (!Number.isSafeInteger(item.capacity) || (item.capacity as number) < 0))) {
+        throw malformed();
+      }
+      const room: Room = { email: item.resourceEmail, name: cleanText(item.resourceName), features: [] };
+      if (text(item.buildingId, 1024)) room.buildingId = item.buildingId;
+      if (text(item.floorName, 1024)) room.floorName = cleanText(item.floorName);
+      if (item.capacity !== undefined) room.capacity = item.capacity as number;
+      if (text(item.resourceType, 1024)) room.resourceType = cleanText(item.resourceType);
+      if (text(item.resourceCategory, 64)) room.category = item.resourceCategory;
+      for (const instance of (item.featureInstances as unknown[] | undefined) ?? []) {
+        const name = record(record(instance)?.feature)?.name;
+        if (text(name, 1024)) room.features.push(cleanText(name));
+      }
+      return room;
+    });
+  }
+
+  buildings(access: string): Promise<Building[]> {
+    return this.directoryPages(access, "buildings", "buildingId,buildingName,floorNames", "buildings", value => {
+      const item = record(value);
+      if (!item || !text(item.buildingId, 1024) || (item.floorNames !== undefined && !Array.isArray(item.floorNames))) {
+        throw malformed();
+      }
+      return { id: item.buildingId, name: text(item.buildingName, 1024) ? cleanText(item.buildingName) : item.buildingId,
+        floorNames: ((item.floorNames as unknown[] | undefined) ?? []).filter(name => text(name, 1024)).map(cleanText) };
+    });
+  }
+
+  async freeBusy(access: string, query: FreeBusyQuery) {
+    const result = record(await this.calendar(access, "/freeBusy", "POST", {
+      timeMin: query.timeMin, timeMax: query.timeMax, items: query.calendars.map(id => ({ id })),
+    }));
+    const calendars = record(result?.calendars);
+    if (!calendars) throw malformed();
+    const entries = Object.entries(calendars);
+    if (entries.length > 1000) throw malformed();
+    return Object.fromEntries(entries.map(([id, value]): [string, BusyCalendar] => {
+      const entry = record(value);
+      if (!text(id, 1024) || !entry || (entry.busy !== undefined && (!Array.isArray(entry.busy) || entry.busy.length > 10_000)) ||
+          (entry.errors !== undefined && !Array.isArray(entry.errors))) throw malformed();
+      const busy = ((entry.busy as unknown[] | undefined) ?? []).map(period => {
+        const range = record(period);
+        if (!text(range?.start, 64) || !text(range.end, 64) || !dateTime.test(range.start) || !dateTime.test(range.end)) {
+          throw malformed();
+        }
+        return { start: range.start, end: range.end };
+      });
+      const errors = ((entry.errors as unknown[] | undefined) ?? []).map(item => {
+        const error = record(item);
+        if (!text(error?.domain, 128) || !text(error.reason, 128)) throw malformed();
+        return { domain: error.domain, reason: error.reason };
+      });
+      return [id, { busy, ...(entry.errors !== undefined ? { errors } : {}) }];
+    }));
   }
 
   async rsvp(access: string, calendar: string, id: string, status: Rsvp, ifMatch?: string) {
@@ -465,10 +576,8 @@ export class Google {
     if (!current || current.id !== id || current.status === "cancelled") throw new ApiError("NOT_FOUND");
     const attendees = current.attendees;
     if (record(current.organizer)?.self !== true || current.attendeesOmitted === true ||
-        (attendees !== undefined && (!Array.isArray(attendees) || attendees.some(value => {
-          const attendee = record(value);
-          return !attendee || attendee.resource === true;
-        }))) || current.recurrence !== undefined || current.recurringEventId !== undefined ||
+        (attendees !== undefined && (!Array.isArray(attendees) || attendees.some(value => !record(value)))) ||
+        current.recurrence !== undefined || current.recurringEventId !== undefined ||
         current.originalStartTime !== undefined || current.locked === true ||
         (current.eventType !== undefined && current.eventType !== "default")) throw new ApiError("FORBIDDEN");
     const event = observe(calendar, current).event;
@@ -477,9 +586,10 @@ export class Google {
     }
     if (!event.version) throw malformed();
     if (event.version !== version) throw new ApiError("VERSION_CONFLICT");
+    // Rooms follow the event without a guest notification policy.
     const hasGuests = Array.isArray(attendees) && attendees.some(value => {
       const attendee = record(value)!;
-      return attendee.self !== true || attendee.organizer !== true;
+      return attendee.resource !== true && (attendee.self !== true || attendee.organizer !== true);
     });
     const { notify, patch } = options;
     if (hasGuests && notify === undefined) throw new ApiError("INVALID_ARGUMENT");
