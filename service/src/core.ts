@@ -1,4 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import { isIP } from "node:net";
 import type { Pool, PoolClient } from "pg";
 
 export const callbackPath = "/v1/google/oauth/callback";
@@ -53,6 +55,24 @@ export interface Settings {
   tickMs: number;
   retentionMs: number;
   renewLeadMs: number;
+  /** Read the client address from the single X-Real-IP header set by a trusted reverse proxy. */
+  trustProxy?: boolean;
+  /** Most concurrent notification streams this process serves. */
+  maxStreams?: number;
+  /** Sustained API requests per minute for one credential or client address. */
+  requestsPerMinute?: number;
+  /** Authorization starts and OAuth callbacks per minute for one client address. */
+  enrollmentPerMinute?: number;
+}
+
+export function clientAddress(req: IncomingMessage, trustProxy = false) {
+  if (trustProxy) {
+    const values = req.headersDistinct["x-real-ip"];
+    const value = values?.length === 1 ? values[0]!.trim() : "";
+    if (isIP(value)) return value.toLowerCase();
+  }
+  const socket = req.socket.remoteAddress ?? "unknown";
+  return socket.startsWith("::ffff:") ? socket.slice(7) : socket;
 }
 
 export class Security {
