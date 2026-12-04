@@ -10,6 +10,9 @@ import type { CalendarEvent, CreateEvent, GoogleWrite, Payload, Rsvp, UpdateEven
 const sessionLifetimeMs = 15 * 60_000;
 const maxBatch = 25;
 const heartbeatMs = 12_000;
+// A reader renews its lease well before it lapses; a crashed process frees the consumer after leaseMs.
+const leaseMs = 30_000;
+const leaseRenewMs = 10_000;
 const deliveryChannel = "gabriel_delivery";
 type Delivery = Payload & {
   schemaVersion: 1; notificationId: string; cursor: string; connectionId: string; observedAt: Date;
@@ -344,20 +347,90 @@ export class CalendarService {
     await db.query("SELECT pg_notify($1,$2)", [deliveryChannel, id]);
   }
 
-  private async withReader<T>(bearer: string, id: string, consumer: string, run: (db: PoolClient, lost: AbortSignal) => Promise<T>) {
+  private async withReader<T>(bearer: string, id: string, consumer: string, run: (lost: AbortSignal) => Promise<T>) {
     await this.grant(bearer, id, consumer);
-    if (this.activeReaders >= Math.max(1, this.pool.options.max - 8)) throw new ApiError("RATE_LIMITED", 1);
+    if (this.activeReaders >= (this.config.maxStreams ?? 1000)) throw new ApiError("RATE_LIMITED", 5);
+    const lease = randomUUID();
+    const { rowCount } = await this.pool.query(
+      `UPDATE consumers SET reader_lease=$2, reader_lease_until=now()+$3::bigint*interval '1 millisecond'
+       WHERE id=$1 AND (reader_lease IS NULL OR reader_lease_until<now())`, [consumer, lease, leaseMs]);
+    if (!rowCount) throw new ApiError("READER_BUSY", 1);
     this.activeReaders++;
+    const lost = new AbortController();
+    let renewedAt = Date.now();
+    const renew = setInterval(() => {
+      if (Date.now() - renewedAt >= leaseMs) return lost.abort();
+      this.pool.query(
+        `UPDATE consumers SET reader_lease_until=now()+$3::bigint*interval '1 millisecond'
+         WHERE id=$1 AND reader_lease=$2`, [consumer, lease, leaseMs])
+        .then(result => {
+          if (result.rowCount) renewedAt = Date.now();
+          else lost.abort();
+        }, () => { /* Retry on the next interval; the lease stays valid until it lapses. */ });
+    }, leaseRenewMs);
     try {
-      const result = await locked(this.pool, `consumer:${consumer}`, run);
-      if (result === undefined) throw new ApiError("READER_BUSY", 1);
-      return result;
+      return await run(lost.signal);
     } finally {
+      clearInterval(renew);
       this.activeReaders--;
+      await this.pool.query(
+        "UPDATE consumers SET reader_lease=NULL, reader_lease_until=NULL WHERE id=$1 AND reader_lease=$2",
+        [consumer, lease]).catch(() => {});
     }
   }
 
-  private async deliveryBatch(db: PoolClient, bearer: string, id: string, consumer: string, sent?: string) {
+  /** Trace only: a failed write must not interrupt delivery. */
+  private async recordSent(consumer: string, seqs: string[]) {
+    if (!seqs.length) return;
+    await this.pool.query(
+      `INSERT INTO notification_deliveries (consumer_id,seq)
+       SELECT $1,seq FROM unnest($2::bigint[]) AS input(seq) WHERE EXISTS (SELECT 1 FROM notifications n WHERE n.seq=input.seq)
+       ON CONFLICT DO NOTHING`, [consumer, seqs]).catch(() => log({ operation: "delivery_trace", code: "INTERNAL" }));
+  }
+
+  /** Recent notifications with the timestamps of each stage, newest first. */
+  async eventTrace(connection: string | null, before: string | null) {
+    const { rows } = await this.pool.query<{
+      seq: string; connection_id: string; calendar_id: string; type: string; changed_fields: string[];
+      event_start: string | null; google_updated_at: Date | null; source_webhook_at: Date | null; observed_at: Date;
+      first_sent_at: Date | null; first_acked_at: Date | null; readers: string;
+    }>(
+      `SELECT n.seq, n.connection_id, c.calendar_id, n.payload->>'type' AS type,
+         coalesce(ARRAY(SELECT jsonb_array_elements_text(n.payload->'changedFields')), '{}') AS changed_fields,
+         coalesce(n.payload->'event'->'start'->>'dateTime', n.payload->'event'->'start'->>'date') AS event_start,
+         n.google_updated_at, n.source_webhook_at, n.observed_at, d.first_sent_at, d.first_acked_at, d.readers
+       FROM notifications n JOIN connections c ON c.id=n.connection_id
+       CROSS JOIN LATERAL (SELECT min(sent_at) AS first_sent_at, min(acked_at) AS first_acked_at, count(*) AS readers
+         FROM notification_deliveries WHERE seq=n.seq) d
+       WHERE ($1::uuid IS NULL OR n.connection_id=$1) AND ($2::bigint IS NULL OR n.seq<$2)
+       ORDER BY n.seq DESC LIMIT 51`, [connection, before]);
+    return { rows: rows.slice(0, 50), next: rows.length > 50 ? rows[49]!.seq : undefined };
+  }
+
+  async traceConnections() {
+    const { rows } = await this.pool.query<{ id: string; calendar_id: string; status: string }>(
+      "SELECT id,calendar_id,status FROM connections ORDER BY (status='active') DESC, id LIMIT 200");
+    return rows;
+  }
+
+  /** Read the next batch on a short-lived pooled connection, so idle readers hold no database connection. */
+  private async deliveryBatch(bearer: string, id: string, consumer: string, sent?: string) {
+    const db = await this.pool.connect();
+    let broken = false;
+    const onError = () => { broken = true; };
+    db.on("error", onError);
+    try {
+      return await this.readBatch(db, bearer, id, consumer, sent);
+    } catch (error) {
+      if (!(error instanceof ApiError)) broken = true;
+      throw error;
+    } finally {
+      db.off("error", onError);
+      db.release(broken);
+    }
+  }
+
+  private async readBatch(db: PoolClient, bearer: string, id: string, consumer: string, sent?: string) {
     return transaction(db, async () => {
       await db.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
       await this.grant(bearer, id, consumer, db);
@@ -385,11 +458,14 @@ export class CalendarService {
 
   async poll(bearer: string, id: string, consumer: string, wait: number, signal: AbortSignal) {
     const until = Date.now() + wait * 1000;
-    return this.withReader(bearer, id, consumer, async (db, lost) => {
+    return this.withReader(bearer, id, consumer, async lost => {
       const abort = AbortSignal.any([signal, lost]);
       while (!abort.aborted) {
-        const batch = await this.deliveryBatch(db, bearer, id, consumer);
-        if (batch.length || Date.now() >= until) return { notifications: batch.map(item => item.notice) };
+        const batch = await this.deliveryBatch(bearer, id, consumer);
+        if (batch.length || Date.now() >= until) {
+          await this.recordSent(consumer, batch.map(item => item.seq));
+          return { notifications: batch.map(item => item.notice) };
+        }
         await delay(Math.min(250, Math.max(0, until - Date.now())), undefined, { signal: abort }).catch(() => {});
       }
       return { notifications: [] };
@@ -397,7 +473,7 @@ export class CalendarService {
   }
 
   async stream(bearer: string, id: string, consumer: string, signal: AbortSignal, output: StreamOutput) {
-    await this.withReader(bearer, id, consumer, async (db, lost) => {
+    await this.withReader(bearer, id, consumer, async lost => {
       const abort = AbortSignal.any([signal, lost]);
       let sent: string | undefined;
       let ready = false;
@@ -408,12 +484,14 @@ export class CalendarService {
         const wake = () => changed.abort();
         this.delivery.on(id, wake);
         try {
-          const batch = await this.deliveryBatch(db, bearer, id, consumer, sent);
+          const batch = await this.deliveryBatch(bearer, id, consumer, sent);
           if (abort.aborted) break;
           if (!ready) {
             await output.ready();
             ready = true;
           }
+          // Record before writing, so an immediate ACK always finds its delivery row.
+          await this.recordSent(consumer, batch.map(item => item.seq));
           for (const { seq, notice } of batch) {
             if (abort.aborted) break;
             await output.send(notice);
@@ -453,6 +531,9 @@ export class CalendarService {
         const expired = await this.expiredThrough(db, id, connection.pruned_through);
         if (BigInt(reader.checkpoint) < BigInt(expired)) throw new ApiError("CURSOR_EXPIRED");
         await db.query("UPDATE consumers SET checkpoint=$2 WHERE id=$1", [consumer, seq]);
+        await db.query(
+          `UPDATE notification_deliveries SET acked_at=clock_timestamp()
+           WHERE consumer_id=$1 AND seq>$2 AND seq<=$3 AND acked_at IS NULL`, [consumer, reader.checkpoint, seq]);
         await this.wakeDelivery(db, id);
       });
     } finally {
@@ -667,12 +748,13 @@ export class CalendarService {
         "SELECT event_id,snapshot FROM events WHERE connection_id=$1 AND event_id=ANY($2::text[])", [id, ids])
         : { rows: [] };
       const before = new Map(rows.map(row => [row.event_id, row.snapshot]));
-      const notices: Payload[] = result.gap ? [{ type: "connection.gap", reason: "provider_cursor_expired", changedFields: [] }] : [];
+      const notices: { payload: Payload; updated?: string }[] = result.gap
+        ? [{ payload: { type: "connection.gap", reason: "provider_cursor_expired", changedFields: [] } }] : [];
       const live: { event_id: string; pending: boolean; snapshot: CalendarEvent }[] = [];
       const cancelled: string[] = [];
       for (const [eventId, after] of result.observed) {
         const notice = cursor && classify(before.get(eventId), after);
-        if (notice) notices.push(notice);
+        if (notice) notices.push({ payload: notice, updated: after.updatedAt });
         if (after.event.status === "cancelled") cancelled.push(eventId);
         else live.push({ event_id: eventId, pending: after.pending, snapshot: after.event });
       }
@@ -700,8 +782,9 @@ export class CalendarService {
         const webhookAt = !result.gap && beforeSync === 1n && duringSync === 0n ? connection.last_webhook_at : null;
         await db.query(
           `INSERT INTO notifications
-             (connection_id,payload,source_webhook_at,webhooks_before_sync,webhooks_during_sync,sync_notice_count)
-           SELECT $1,value,$3,$4,$5,$6 FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS input(value,position)
+             (connection_id,payload,google_updated_at,source_webhook_at,webhooks_before_sync,webhooks_during_sync,sync_notice_count)
+           SELECT $1,value->'payload',(value->>'updated')::timestamptz,$3,$4,$5,$6
+           FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS input(value,position)
            ORDER BY position`, [id, JSON.stringify(notices), webhookAt, beforeSync.toString(), duringSync.toString(), notices.length]);
         await this.wakeDelivery(db, id);
       }

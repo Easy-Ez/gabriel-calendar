@@ -2,6 +2,8 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import pg from "pg";
+import { clearAllSignInFailures, endAllSessions } from "./admin-auth.js";
+import { setAdminPassword, validAdminPassword } from "./admin-password.js";
 import { log, opaque, text, transaction } from "./core.js";
 import type { Settings } from "./core.js";
 import { httpServer } from "./http.js";
@@ -10,7 +12,8 @@ import { CalendarService } from "./service.js";
 const { Pool } = pg;
 const migrations = ["001_initial.sql", "002_event_create.sql", "003_event_manage.sql", "004_event_guests.sql",
   "005_onboarding_timing.sql", "006_delivery_timing.sql", "007_reserved.sql", "008_consumer_write_defaults.sql",
-  "009_shared_enrollment.sql", "010_admin_settings.sql"];
+  "009_shared_enrollment.sql", "010_admin_settings.sql", "011_admin_sessions_and_reader_leases.sql", "012_event_trace.sql"];
+const commands = ["migrate", "reset-admin-password"];
 
 function required(name: string, max = 8192) {
   const value = process.env[name];
@@ -49,6 +52,10 @@ function settings(): Settings {
     catchupMs: numberSetting("GABRIEL_CATCHUP_MS", 300_000, 10_000, 3_600_000),
     retentionMs: numberSetting("GABRIEL_RETENTION_MS", 7 * 86400_000, 60_000, 30 * 86400_000),
     renewLeadMs: 3_600_000,
+    trustProxy: process.env.GABRIEL_TRUST_PROXY === "true",
+    maxStreams: numberSetting("GABRIEL_MAX_STREAMS", 1000, 1, 100_000),
+    requestsPerMinute: numberSetting("GABRIEL_REQUESTS_PER_MINUTE", 300, 10, 100_000),
+    enrollmentPerMinute: numberSetting("GABRIEL_ENROLLMENT_PER_MINUTE", 20, 1, 10_000),
   };
 }
 
@@ -75,7 +82,7 @@ export async function migrate(pool: pg.Pool) {
 
 async function main() {
   const mode = process.argv[2];
-  if (mode && mode !== "migrate") throw new Error("command");
+  if (mode && !commands.includes(mode)) throw new Error("command");
   const pool = new Pool({
     connectionString: required("DATABASE_URL"),
     max: 24,
@@ -85,6 +92,10 @@ async function main() {
   pool.on("error", () => log({ operation: "database", code: "CONNECTION_LOST" }));
   if (mode === "migrate") {
     try { await migrate(pool); } finally { await pool.end(); }
+    return;
+  }
+  if (mode === "reset-admin-password") {
+    try { await resetAdminPassword(pool); } finally { await pool.end(); }
     return;
   }
 
@@ -113,6 +124,65 @@ async function main() {
   await new Promise<void>(resolve => server.close(() => resolve()));
   service.stopDelivery();
   await pool.end();
+}
+
+/** Read one line from stdin; on a terminal, hide what is typed. */
+async function readSecret(prompt: string) {
+  const input = process.stdin;
+  if (!input.isTTY) {
+    let data = "";
+    for await (const chunk of input) {
+      data += chunk;
+      if (data.length > 4096) break;
+      const end = data.search(/\r?\n/);
+      if (end >= 0) return data.slice(0, end);
+    }
+    return data;
+  }
+  process.stderr.write(prompt);
+  input.setRawMode(true);
+  input.resume();
+  try {
+    return await new Promise<string>(resolve => {
+      let value = "";
+      const onData = (chunk: Buffer) => {
+        for (const char of chunk.toString("utf8")) {
+          if (char === "\r" || char === "\n") {
+            input.off("data", onData);
+            return resolve(value);
+          }
+          if (char === "\u0003") process.exit(130);
+          value = char === "\u007f" || char === "\b" ? [...value].slice(0, -1).join("") : value + char;
+        }
+      };
+      input.on("data", onData);
+    });
+  } finally {
+    input.setRawMode(false);
+    input.pause();
+    process.stderr.write("\n");
+  }
+}
+
+async function resetAdminPassword(pool: pg.Pool) {
+  const { rowCount } = await pool.query("SELECT version FROM schema_migrations WHERE version=$1", [migrations.length]);
+  if (!rowCount) throw new Error("migration");
+  const password = (await readSecret("New administrator password (16-128 characters): ")).normalize("NFC");
+  if (!validAdminPassword(password)) {
+    process.stderr.write("Use a password of 16-128 characters without control characters. Nothing changed.\n");
+    process.exitCode = 2;
+    return;
+  }
+  if (process.stdin.isTTY && (await readSecret("Confirm the new password: ")).normalize("NFC") !== password) {
+    process.stderr.write("The passwords do not match. Nothing changed.\n");
+    process.exitCode = 2;
+    return;
+  }
+  await setAdminPassword(pool, password);
+  await endAllSessions(pool);
+  await clearAllSignInFailures(pool);
+  log({ operation: "admin_password", code: "RESET" });
+  process.stderr.write("Administrator password replaced. Existing sessions were signed out and sign-in locks cleared.\n");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

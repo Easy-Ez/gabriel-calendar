@@ -5,7 +5,7 @@ import type { Server } from "node:http";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import pg from "pg";
 import Ajv2020 from "ajv/dist/2020.js";
@@ -20,7 +20,7 @@ import { observeVisibility } from "../src/visibility.js";
 
 const calendar = "guest@example.invalid";
 const invited = (id: string, title = "Synthetic meeting") => ({
-  id, etag: '"v1"', summary: title, status: "confirmed",
+  id, etag: '"v1"', summary: title, status: "confirmed", updated: "2029-12-31T23:59:59.500Z",
   start: { date: "2030-01-01" }, end: { date: "2030-01-02" },
   organizer: { email: "organizer@example.invalid" },
   attendees: [
@@ -74,15 +74,39 @@ test("service CLI migrates and serves readiness", { skip: !process.env.GABRIEL_T
     }
     assert.equal(healthy?.status, 200);
     assert.deepEqual(await healthy?.json(), { status: "ok" });
-    const dashboard = await fetch(base + "/admin", {
-      headers: { Authorization: "Basic " + Buffer.from(`admin:${adminToken}`).toString("base64") },
+    const signIn = (password: string) => fetch(base + "/admin/login", {
+      method: "POST", redirect: "manual", headers: { Origin: env.PUBLIC_BASE_URL },
+      body: new URLSearchParams({ username: "admin", password }),
     });
+    const login = await fetch(base + "/admin/login");
+    assert.equal(login.status, 200);
+    assert.match(await login.text(), /autocomplete="current-password"/);
+    const signedIn = await signIn(adminToken);
+    assert.equal(signedIn.status, 303);
+    const cookie = /^(__Host-gabriel_admin=[A-Za-z0-9_-]{43});/.exec(signedIn.headers.get("set-cookie") ?? "")?.[1];
+    assert(cookie);
+    const dashboard = await fetch(base + "/admin", { headers: { Cookie: cookie } });
     assert.equal(dashboard.status, 200);
     assert.equal(dashboard.headers.get("referrer-policy"), "same-origin");
     assert.match(await dashboard.text(), /No enrollment token has been created/);
+
+    // An operator replaces a forgotten password from the server; sessions end and locks clear.
+    const recovered = nonce().slice(0, 30);
+    const reset = spawn(process.execPath, [...args, "reset-admin-password"], { env, stdio: ["pipe", "ignore", "ignore"] });
+    reset.stdin.end(recovered + "\n");
+    assert.equal((await once(reset, "exit"))[0], 0);
+    assert.equal((await fetch(base + "/admin", { headers: { Cookie: cookie }, redirect: "manual" })).status, 303);
+    assert.equal((await signIn(adminToken)).status, 400);
+    assert.equal((await signIn(recovered)).status, 303);
+    const short = spawn(process.execPath, [...args, "reset-admin-password"], { env, stdio: ["pipe", "ignore", "ignore"] });
+    short.stdin.end("too short\n");
+    assert.equal((await once(short, "exit"))[0], 2);
   } finally {
     child.kill("SIGTERM");
     assert.equal((await exited)[0], 0);
+    const cleanup = new pg.Pool({ connectionString: database });
+    await cleanup.query("DELETE FROM admin_password; DELETE FROM admin_sessions; DELETE FROM admin_login_throttle")
+      .finally(() => cleanup.end());
   }
 });
 
@@ -114,6 +138,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
     baseUrl: "https://calendar.example.invalid", googleClientId: "synthetic-web-client", googleClientSecret: nonce(),
     dataKey: randomBytes(32), adminTokenDigest: digest(adminToken),
     tickMs: 5, catchupMs: 10_000, retentionMs: 60_000, renewLeadMs: 60_000,
+    trustProxy: true, enrollmentPerMinute: 10_000,
   };
   const live = new Map([["baseline", invited("baseline")]]);
   const createdEvents = new Map<string, ReturnType<typeof invited>>();
@@ -228,12 +253,13 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
           assert.deepEqual(other, {});
           if (createdEvents.has(id)) return send({}, 409);
           const entry = { id, summary, start, end, status: "confirmed", etag: '"created"', iCalUID: id + "@provider.example.invalid",
+            updated: "2029-12-31T23:59:59.500Z",
             organizer: { email: calendar, self: true }, attendees: attendees ?? [], extendedProperties };
           if (attendees) {
             assert.deepEqual(attendees, [{ email: visitorCalendar }]);
             const mode = url.searchParams.get("sendUpdates");
             guestWrites.push("create:" + mode);
-            if (mode === "all") visitorChanges.push({ ...entry, id: "copy" + id, organizer: { email: calendar },
+            if (mode === "all") visitorChanges.push({ ...entry, id: "copy" + id, updated: "2029-12-31T23:59:59.500Z", organizer: { email: calendar },
               attendees: [{ email: visitorCalendar, self: true, responseStatus: "needsAction" }] });
           }
           createdEvents.set(id, entry);
@@ -291,7 +317,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
           const changed = { ...entry, ...update, etag: '"updated"' };
           live.set(id, changed);
           changes.push(changed);
-          if (withGuests && mode === "all") visitorChanges.push({ ...changed, id: "copy" + id,
+          if (withGuests && mode === "all") visitorChanges.push({ ...changed, id: "copy" + id, updated: "2029-12-31T23:59:59.500Z",
             organizer: { email: calendar }, attendees: [{ email: visitorCalendar, self: true, responseStatus: "needsAction" }] });
           return send(changed);
         }
@@ -341,9 +367,24 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
     });
   }
 
-  function admin(path: string, method = "GET", origin = config.baseUrl, credential = adminToken, body?: URLSearchParams) {
+  const adminSessions = new Map<string, string>();
+  function signIn(password: string, address = "203.0.113.10", username = "admin", origin = config.baseUrl) {
+    return fetch(base + "/admin/login", { method: "POST", redirect: "manual",
+      headers: { Origin: origin, "X-Real-IP": address }, body: new URLSearchParams({ username, password }) });
+  }
+  async function adminSession(password: string) {
+    if (!adminSessions.has(password)) {
+      const response = await signIn(password);
+      const cookie = /^(__Host-gabriel_admin=[A-Za-z0-9_-]{43});/.exec(response.headers.get("set-cookie") ?? "")?.[1];
+      if (response.status !== 303 || !cookie) return undefined;
+      adminSessions.set(password, cookie);
+    }
+    return adminSessions.get(password);
+  }
+  async function admin(path: string, method = "GET", origin = config.baseUrl, credential = adminToken, body?: URLSearchParams) {
+    const cookie = await adminSession(credential);
     return fetch(base + path, { method, redirect: "manual", headers: {
-      Authorization: "Basic " + Buffer.from(`admin:${credential}`).toString("base64"), Origin: origin,
+      Origin: origin, "X-Real-IP": "203.0.113.10", ...(cookie ? { Cookie: cookie } : {}),
     }, body });
   }
 
@@ -372,10 +413,43 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   }
 
   let teamToken = await rotate();
-  const anonymous = await fetch(base + "/admin");
-  assert.equal(anonymous.status, 401);
+  const anonymous = await fetch(base + "/admin", { redirect: "manual" });
+  assert.equal(anonymous.status, 303);
+  assert.equal(anonymous.headers.get("location"), "/admin/login");
   assert(!(await anonymous.text()).includes(teamToken));
-  assert.equal((await admin("/admin", "GET", config.baseUrl, teamToken)).status, 401);
+  assert.equal((await fetch(base + "/admin/token/rotate", { method: "POST", headers: { Origin: config.baseUrl } })).status, 401);
+  assert.equal((await admin("/admin", "GET", config.baseUrl, teamToken)).status, 303);
+  const signInPage = await fetch(base + "/admin/login");
+  assert.equal(signInPage.status, 200);
+  assert.match(await signInPage.text(), /autocomplete="username"[\s\S]*autocomplete="current-password"/);
+  const issued = await signIn(adminToken, "203.0.113.11");
+  assert.equal(issued.status, 303);
+  assert.match(issued.headers.get("set-cookie")!, /^__Host-gabriel_admin=[A-Za-z0-9_-]{43}; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=43200$/);
+  assert.equal((await signIn(adminToken, "203.0.113.11", "root")).status, 400);
+  assert.equal((await signIn(adminToken, "203.0.113.11", "admin", "https://untrusted.example.invalid")).status, 403);
+  const signedOut = /^(__Host-gabriel_admin=[^;]+)/.exec(issued.headers.get("set-cookie")!)![1]!;
+  assert.equal((await fetch(base + "/admin", { headers: { Cookie: signedOut }, redirect: "manual" })).status, 200);
+  const logout = await fetch(base + "/admin/logout", { method: "POST", redirect: "manual",
+    headers: { Cookie: signedOut, Origin: config.baseUrl } });
+  assert.equal(logout.status, 303);
+  assert.match(logout.headers.get("set-cookie")!, /Max-Age=0/);
+  assert.equal((await fetch(base + "/admin", { headers: { Cookie: signedOut }, redirect: "manual" })).status, 303);
+
+  // Repeated failures from one address lock it, before any password is checked; other addresses are unaffected.
+  const attacker = "198.51.100.7";
+  for (let attempt = 1; attempt <= 5; attempt++) assert.equal((await signIn(nonce(), attacker)).status, 400);
+  const locked = await signIn(adminToken, attacker);
+  assert.equal(locked.status, 429);
+  assert(Number(locked.headers.get("retry-after")) > 0 && Number(locked.headers.get("retry-after")) <= 60);
+  assert.match(await locked.text(), /Too many failed attempts/);
+  assert.equal((await signIn(adminToken, "198.51.100.8")).status, 303);
+  await pool.query("UPDATE admin_login_throttle SET locked_until=now()-interval '1 second' WHERE scope=$1", ["ip:" + attacker]);
+  assert.equal((await signIn(nonce(), attacker)).status, 400);
+  const { rows: [lock] } = await pool.query(
+    "SELECT failures, extract(epoch FROM locked_until-now()) AS wait FROM admin_login_throttle WHERE scope=$1", ["ip:" + attacker]);
+  assert.equal(lock.failures, 6);
+  assert(lock.wait > 60 && lock.wait <= 120, "the lock doubles after each further failure");
+  await pool.query("DELETE FROM admin_login_throttle");
   assert.equal((await admin("/admin/token/rotate", "POST", "https://untrusted.example.invalid")).status, 403);
   assert.equal((await admin("/admin/token/reveal", "POST", "https://untrusted.example.invalid")).status, 403);
   assert.equal((await admin("/admin/token/reveal", "GET")).status, 404);
@@ -590,6 +664,27 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   const stream = await openStream();
   assert.equal((await stream.next()).event, "ready");
   assert.equal((await json(await request(streamPath + "/notifications", streamReader.credential), 409)).error.code, "READER_BUSY");
+  // Idle streams hold leases, not database connections: open more readers than the pool has connections.
+  const extraReaders = await Promise.all(Array.from({ length: (pool.options.max ?? 10) * 2 }, async () => {
+    const credential = nonce();
+    const consumer = randomUUID();
+    await pool.query(
+      `INSERT INTO consumers (id,connection_id,grant_digest,checkpoint)
+       SELECT $1,id,$2,(SELECT coalesce(max(seq),0) FROM notifications WHERE connection_id=$3) FROM connections WHERE id=$3`,
+      [consumer, digest(credential), streamReader.connectionId]);
+    return openStream(path + "/consumers/" + consumer, credential);
+  }));
+  for (const extra of extraReaders) assert.equal((await extra.next()).event, "ready");
+  assert.equal((await request(path, streamReader.credential)).status, 200, "the pool still serves other requests");
+  for (const extra of extraReaders) extra.stop();
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const { rows: [held] } = await pool.query<{ count: string }>(
+      "SELECT count(*) FROM consumers WHERE connection_id=$1 AND reader_lease IS NOT NULL", [streamReader.connectionId]);
+    if (held!.count === "1") break;
+    await delay(20);
+  }
+  assert.equal((await pool.query("SELECT 1 FROM consumers WHERE connection_id=$1 AND reader_lease IS NOT NULL",
+    [streamReader.connectionId])).rowCount, 1, "closed streams release their leases");
   const watch = watchRecords[0]!;
   const newInvite = invited("newinvite");
   live.set(newInvite.id, newInvite);
@@ -936,7 +1031,8 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert(!dashboardHtml.includes(calendar) && !dashboardHtml.includes(visitorCalendar));
   assert(dashboardHtml.includes(`id="access-code" value="${teamToken}"`));
   const disconnect = `/admin/connections/${connectionId}/disconnect`;
-  assert.equal((await request(disconnect, reader.credential, "POST")).status, 401);
+  assert.equal((await request(disconnect, reader.credential, "POST")).status, 403);
+  assert.equal((await request(disconnect, reader.credential, "POST", undefined, { Origin: config.baseUrl })).status, 401);
   assert.equal((await admin(disconnect, "POST", "https://untrusted.example.invalid")).status, 403);
   assert.equal((await admin(disconnect, "POST")).status, 303);
   assert.equal((await request(unredeemed.path + "/consumer", unredeemed.credential, "POST")).status, 404);
@@ -945,6 +1041,21 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert.equal((await request(path, reader.credential)).status, 401);
   assert.equal((await json(await request(visitorConnection, visitorReader.credential))).status, "active");
   assert.match(await (await admin("/admin")).text(), /Disconnected/);
+
+  // The trace page follows each notice from Google's change to the client's ACK.
+  const { rows: [traced] } = await pool.query(
+    `SELECT count(*) FILTER (WHERE d.acked_at IS NOT NULL) AS acked, count(*) FILTER (WHERE n.google_updated_at IS NOT NULL) AS stamped
+     FROM notifications n LEFT JOIN notification_deliveries d ON d.seq=n.seq WHERE n.connection_id=$1`, [visitorReader.connectionId]);
+  assert(Number(traced.acked) > 0, "acknowledged deliveries are recorded");
+  assert(Number(traced.stamped) > 0, "Google's modified time is recorded");
+  const trace = await admin("/admin/events?connection=" + visitorReader.connectionId);
+  assert.equal(trace.status, 200);
+  const traceHtml = await trace.text();
+  assert.match(traceHtml, /Event delivery trace/);
+  assert.match(traceHtml, /<time datetime="2029-12-31T23:59:59\.500Z">/);
+  assert(!traceHtml.includes(visitorCalendar) && !traceHtml.includes("Synthetic meeting"), "calendars and titles stay masked");
+  assert.equal((await admin("/admin/events?connection=not-a-uuid")).status, 400);
+  assert.equal((await fetch(base + "/admin/events", { redirect: "manual" })).status, 303);
 
   const newPassword = nonce().slice(0, 20) + " : 新密码";
   const change = (current: string, next: string, confirm = next, origin = config.baseUrl, credential = adminToken) =>
@@ -955,11 +1066,16 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   const changed = await change(adminToken, newPassword);
   assert.equal(changed.status, 200);
   assert(!(await changed.text()).includes(newPassword));
-  assert.equal((await admin("/admin")).status, 401);
+  assert.match(changed.headers.get("set-cookie")!, /Max-Age=0/);
+  assert.equal((await fetch(base + "/admin", { headers: { Cookie: adminSessions.get(adminToken)! }, redirect: "manual" })).status,
+    303, "changing the password signs out every session");
+  adminSessions.clear();
+  assert.equal((await admin("/admin")).status, 303);
   assert.equal((await admin("/admin", "GET", config.baseUrl, newPassword)).status, 200);
   const nextPassword = nonce().slice(0, 24);
   assert.equal((await change(newPassword, nextPassword, nextPassword, config.baseUrl, newPassword)).status, 200);
-  assert.equal((await admin("/admin", "GET", config.baseUrl, newPassword)).status, 401);
+  adminSessions.clear();
+  assert.equal((await admin("/admin", "GET", config.baseUrl, newPassword)).status, 303);
   assert.equal((await admin("/admin", "GET", config.baseUrl, nextPassword)).status, 200);
   assert.ifError(fakeError);
 });

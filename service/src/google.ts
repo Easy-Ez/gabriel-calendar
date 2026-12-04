@@ -32,6 +32,8 @@ const copyFields = "id,iCalUID,status,summary,start,end";
 export interface Observed {
   event: CalendarEvent;
   pending: boolean;
+  /** Google's last-modified time of this copy, kept for delivery tracing only. */
+  updatedAt?: string;
 }
 export const eventTypes = ["invitation.received", "event.created", "event.updated", "event.cancelled", "event.rsvp_changed"] as const;
 type EventType = typeof eventTypes[number];
@@ -178,7 +180,11 @@ export function observe(calendar: string, value: unknown): Observed {
   if (text(input.recurringEventId, 1024) && eventId.test(input.recurringEventId)) event.recurringEventId = input.recurringEventId;
   const original = eventTime(input.originalStartTime);
   if (original) event.originalStartTime = original;
-  if (status === "cancelled") return { event, pending: false };
+  const updatedAt = typeof input.updated === "string" && input.updated.length <= 64 &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(input.updated) &&
+    Number.isFinite(Date.parse(input.updated)) ? input.updated : undefined;
+  const stamp = updatedAt ? { updatedAt } : {};
+  if (status === "cancelled") return { event, pending: false, ...stamp };
 
   if (validVersion(input.etag)) event.version = input.etag;
   if (typeof input.summary === "string") event.title = cleanText(input.summary);
@@ -195,6 +201,7 @@ export function observe(calendar: string, value: unknown): Observed {
   return {
     event,
     pending: event.myResponse === "needsAction" && self?.organizer !== true && record(input.organizer)?.self !== true,
+    ...stamp,
   };
 }
 
