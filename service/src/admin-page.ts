@@ -65,6 +65,16 @@ const styles = `
     padding: .55rem .65rem; background: #fff; color: inherit; font: inherit; }
   input[readonly] { background: #f5f6fc; }
   .notice { border: 1px solid #eacbd4; background: #fff2f5; color: #8c233a; padding: .65rem .8rem; border-radius: .5rem; }
+  .filters { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin-bottom: 1rem; }
+  .filters .field { min-width: min(100%, 22rem); }
+  select { min-height: 2.6rem; border: 1px solid #aeb6cb; border-radius: .5rem; padding: .45rem .6rem;
+    background: #fff; color: inherit; font: inherit; }
+  .trace td { vertical-align: top; }
+  .nowrap { white-space: nowrap; }
+  .stage { display: block; white-space: nowrap; }
+  .delta { display: block; font-size: .75rem; color: var(--muted); white-space: nowrap; }
+  .delta.slow { color: #8a4b00; font-weight: 650; }
+  .legend { display: grid; gap: .25rem; margin: 0 0 1rem; padding-left: 1.1rem; color: var(--muted); font-size: .85rem; }
   @media (max-width: 44rem) { .grid { grid-template-columns: 1fr; } }
 `;
 

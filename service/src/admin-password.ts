@@ -1,5 +1,6 @@
 import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { ApiError, digest, opaque } from "./core.js";
+import type { Pool } from "pg";
 import type { CalendarService } from "./service.js";
 
 const maxLength = 128;
@@ -11,19 +12,6 @@ let pending = 0;
 export function validAdminPassword(value: string) {
   const size = [...value].length;
   return size >= 16 && size <= maxLength && !controls.test(value) && value.trim().length > 0;
-}
-
-export function adminPassword(header: string) {
-  const encoded = /^Basic ([A-Za-z0-9+/]{4,692}={0,2})$/i.exec(header)?.[1];
-  if (!encoded) return;
-  const bytes = Buffer.from(encoded, "base64");
-  if (bytes.toString("base64") !== encoded) return;
-  try {
-    const value = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    if (!value.startsWith("admin:")) return;
-    const password = value.slice(6).normalize("NFC");
-    if (validAdminPassword(password)) return password;
-  } catch { /* Invalid UTF-8 cannot be a password. */ }
 }
 
 export function samePassword(left: string, right: string) {
@@ -58,13 +46,25 @@ export async function verifyAdminPassword(service: CalendarService, password: st
   if (timingSafeEqual(key, Buffer.from(match[2]!, "base64url"))) return stored;
 }
 
-export async function changeAdminPassword(service: CalendarService, previous: string | null, password: string) {
+async function newVerifier(password: string) {
   const salt = randomBytes(16);
   const key = await derive(password, salt);
-  const verifier = salt.toString("base64url") + "." + key.toString("base64url");
+  return salt.toString("base64url") + "." + key.toString("base64url");
+}
+
+export async function changeAdminPassword(service: CalendarService, previous: string | null, password: string) {
+  const verifier = await newVerifier(password);
   const result = previous === null
     ? await service.pool.query(
       "INSERT INTO admin_password (singleton,verifier) VALUES (true,$1) ON CONFLICT (singleton) DO NOTHING", [verifier])
     : await service.pool.query("UPDATE admin_password SET verifier=$1 WHERE singleton AND verifier=$2", [verifier, previous]);
   if (!result.rowCount) throw new ApiError("FORBIDDEN");
+}
+
+/** Operator recovery: replace the administrator password unconditionally. */
+export async function setAdminPassword(pool: Pool, password: string) {
+  const verifier = await newVerifier(password);
+  await pool.query(
+    `INSERT INTO admin_password (singleton,verifier) VALUES (true,$1)
+     ON CONFLICT (singleton) DO UPDATE SET verifier=excluded.verifier`, [verifier]);
 }

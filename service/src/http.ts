@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ApiError, calendarId, callbackPath, eventId, log, opaque, record, text, uuid, webhookPath } from "./core.js";
+import { ApiError, calendarId, callbackPath, clientAddress, digest, eventId, log, opaque, record, text, uuid, webhookPath } from "./core.js";
 import { createInput, freeBusyInput, guestNotification, responses, updateInput, validVersion } from "./google.js";
 import type { GoogleWrite, Rsvp } from "./google.js";
 import type { CalendarService } from "./service.js";
 import { admin } from "./admin.js";
+import { RateLimiter } from "./rate-limit.js";
 
 const bodyLimit = 6144;
 type Reply = { status: number; body?: object | string; googleConfirmedAt?: number };
@@ -204,13 +205,42 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
   throw new ApiError("NOT_FOUND");
 }
 
+interface Limits { credential: RateLimiter; address: RateLimiter; enrollment: RateLimiter }
+
+function limits(service: CalendarService): Limits {
+  const perMinute = service.config.requestsPerMinute ?? 300;
+  return {
+    // Each SDK credential gets its own budget; one address (an office NAT, say) gets ten budgets in total.
+    credential: new RateLimiter(perMinute, Math.max(30, perMinute / 2)),
+    address: new RateLimiter(perMinute * 10, perMinute * 5),
+    // Starting an authorization or finishing it in the browser is rare for a real person.
+    enrollment: new RateLimiter(service.config.enrollmentPerMinute ?? 20,
+      Math.max(1, Math.floor((service.config.enrollmentPerMinute ?? 20) / 2))),
+  };
+}
+
+function throttle(service: CalendarService, limiter: Limits, req: IncomingMessage, pathname: string) {
+  if (pathname === webhookPath || pathname === "/healthz") return;
+  const address = clientAddress(req, service.config.trustProxy);
+  let wait = limiter.address.take(address);
+  if (!wait && (pathname === callbackPath || (pathname === "/v1/connect-sessions" && req.method === "POST"))) {
+    wait = limiter.enrollment.take(address);
+  }
+  const authorization = req.headersDistinct.authorization;
+  const bearer = authorization?.length === 1 ? /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(authorization[0]!)?.[1] : undefined;
+  if (!wait && bearer && pathname.startsWith("/v1/connections/")) wait = limiter.credential.take(digest(bearer));
+  if (wait) throw new ApiError("RATE_LIMITED", wait);
+}
+
 export function httpServer(service: CalendarService, shutdown?: AbortSignal) {
+  const limiter = limits(service);
   return createServer({ maxHeaderSize: 16_384, requestTimeout: 15_000, headersTimeout: 10_000 }, (req, res) => {
-    void handle(service, req, res, shutdown);
+    void handle(service, limiter, req, res, shutdown);
   });
 }
 
-async function handle(service: CalendarService, req: IncomingMessage, res: ServerResponse, shutdown?: AbortSignal) {
+async function handle(service: CalendarService, limiter: Limits, req: IncomingMessage, res: ServerResponse,
+  shutdown?: AbortSignal) {
   const id = randomUUID();
   const signal = new AbortController();
   res.on("close", () => signal.abort());
@@ -225,6 +255,7 @@ async function handle(service: CalendarService, req: IncomingMessage, res: Serve
       throw new ApiError("INVALID_ARGUMENT");
     }
     const url = new URL(req.url, "https://service.invalid");
+    throttle(service, limiter, req, url.pathname);
     if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
       await admin(service, req, res, url);
       return;

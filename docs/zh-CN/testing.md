@@ -27,14 +27,43 @@ Google 需要能通过公开信任的 TLS 证书访问 Webhook。OAuth 请求使
 | `GABRIEL_TICK_MS` | 工作循环间隔，默认 1,000 毫秒 |
 | `GABRIEL_CATCHUP_MS` | 定期增量补收间隔，默认 300,000 毫秒 |
 | `GABRIEL_RETENTION_MS` | 投递保留期，默认 604,800,000 毫秒 |
+| `GABRIEL_TRUST_PROXY` | 设为 `true` 时，从反向代理设置的单个 `X-Real-IP` 请求头读取客户端地址，用于限速和登录锁定。只在服务仅能经代理访问时开启 |
+| `GABRIEL_MAX_STREAMS` | 单个进程最多同时服务的通知流，默认 1,000。超出时返回 `RATE_LIMITED`，SDK 自动退避重连 |
+| `GABRIEL_REQUESTS_PER_MINUTE` | 每个 SDK 凭据每分钟的持续请求数，默认 300。同一客户端地址合计为它的 10 倍 |
+| `GABRIEL_ENROLLMENT_PER_MINUTE` | 同一客户端地址每分钟发起授权和完成 OAuth 回调的次数，默认 20 |
 
 ## 接入码与连接管理
 
-1. 在服务的 HTTPS 地址打开 `/admin`，用用户名 `admin` 和管理员密码登录。首次使用密钥管理系统中的初始管理员凭据。点 **Change password**，输入当前密码并设置自己的 16–128 字符密码。保存后用新密码登录。
+1. 在服务的 HTTPS 地址打开 `/admin`，在登录页用用户名 `admin` 和管理员密码登录，浏览器和密码管理器可以保存这组凭据。首次使用密钥管理系统中的初始管理员凭据。点 **Change password**，输入当前密码并设置自己的 16–128 字符密码。保存后所有管理员会话都会退出，用新密码重新登录。
 2. 当前共享码直接显示在 **Team access**，点 **Copy access code** 复制。首次使用时点 **Create access code**。只保留过校验值的旧码可通过 **Save existing access code** 录入一次原值，服务验证后会加密保存，原码继续有效。通过团队的密钥管理系统将 HTTPS 地址和接入码分发给同事。Google 项目仍处于 External / Testing 时，账号仍须加入 Google 测试用户名单。
 3. 同事把地址填入 SDK 的 `baseUrl` / `base_url`，将共享码传给 `token`，在 SDK 打开的 Google 页面用自己的账号授权。SDK 拿到独立的 consumer grant，之后读写和接收 SSE 都用这份凭据。
 
 点 **Replace access code** 并确认可轮换共享码。旧码和它发起的未完成会话立即失效，已领取的 consumer grant 继续工作。管理页显示连接 ID、脱敏日历、状态和最近同步时间。对某条连接点 **Disconnect** 并确认会解除绑定、撤销该连接的所有 consumer grant 并尝试停止 Google Watch。持有当前接入码的账号可以重新授权。若接入码泄露，先重置，再断开任何需要撤销的连接。
+
+### 事件链路查询
+
+管理页的 **Trace event delivery**（`/admin/events`）按通知列出每一段的时间：Google 修改该日历事件副本的时间、Google 推送到达服务的时间、服务完成同步并生成通知的时间，以及首个读取方收到和确认的时间。每段下方显示与上一段的间隔，偏慢的段会高亮。可按连接筛选，也可在连接列表中点 **Events** 直接查看某个连接。
+
+- 「Google updated」取自 Google 事件的 `updated` 字段，使用 Google 的时钟；其余时间都来自服务的数据库时钟。合计时间跨两个时钟，只作参考。
+- 只有一次推送对应一次同步时才能把推送时间归到通知上，否则显示 Not attributed，例如由定期补收发现的变更。
+- 页面隐藏日历地址和会议标题。记录随通知一起按 `GABRIEL_RETENTION_MS` 清理。
+
+### 管理员登录安全
+
+- 登录成功后，服务发放仅限 HTTPS、脚本不可读、只在本站请求中携带的会话 Cookie。会话空闲 30 分钟或登录 12 小时后失效，可点 **Sign out** 主动退出。
+- 同一客户端地址在 15 分钟内连续登录失败 5 次后被锁定 1 分钟，之后每多失败一次锁定时间翻倍，最长 1 小时。全站一小时内失败 50 次后，所有地址暂停登录，最长 15 分钟。锁定期间不校验密码，返回 429 和 `Retry-After`。
+- 安静 15 分钟后计数清零，登录成功会清除该地址的失败记录。登录结果写入日志，记录客户端地址，不记录密码。
+- 服务经代理访问时开启 `GABRIEL_TRUST_PROXY`，并让代理按下方示例传递真实客户端地址，否则所有请求会被算作同一地址。
+
+### 忘记管理员密码
+
+服务只保存密码的加盐 scrypt 校验值，无法找回原密码。有服务器和数据库访问权限的操作者可以重置：在服务的运行环境中执行下面的命令，按提示输入两次新密码，输入不回显。也可以从标准输入传入一行密码。
+
+```bash
+node dist/service/src/main.js reset-admin-password
+```
+
+重置立即生效，同时退出所有管理员会话并清除登录锁定。命令需要与服务相同的 `DATABASE_URL`，且数据库已完成迁移。
 
 ### 写入范围与升级
 
@@ -85,9 +114,13 @@ OAuth Testing 的公开限制包括测试用户范围和授权有效期。Google
 
 ## 反向代理审查示例
 
-把下列 `server` 块放在 NGINX 的 `http` 配置中。将证书交由部署环境管理，检查配置后再由部署操作者加载。整个服务 origin 禁止记录原始请求 URI 和请求头，避免 OAuth 查询参数及日历路径进入代理日志。SSE 每约 12 秒发送一次空闲心跳。保留 `proxy_buffering off` 和较长的读取超时，让事件与心跳及时通过代理。
+把下列配置放在 NGINX 的 `http` 配置中。将证书交由部署环境管理，检查配置后再由部署操作者加载。整个服务 origin 禁止记录原始请求 URI 和请求头，避免 OAuth 查询参数及日历路径进入代理日志。SSE 每约 12 秒发送一次空闲心跳。保留 `proxy_buffering off` 和较长的读取超时，让事件与心跳及时通过代理。
+
+代理用 `X-Real-IP` 把真实客户端地址传给服务，服务开启 `GABRIEL_TRUST_PROXY=true` 后据此限速和锁定登录。前面还有 Cloudflare 等 CDN 时，只信任 CDN 地址段传来的 `CF-Connecting-IP`，并按 CDN 公布的列表维护 `set_real_ip_from`；没有 CDN 时删掉这两行。登录接口另在代理层限速，作为服务内锁定之外的一层。
 
 ```nginx
+limit_req_zone $binary_remote_addr zone=gabriel_admin_login:1m rate=10r/m;
+
 server {
     listen 443 ssl;
     server_name calendar.example.invalid;
@@ -101,10 +134,24 @@ server {
     client_max_body_size 8k;
     client_body_timeout 15s;
 
+    # Cloudflare: trust its published ranges only (https://www.cloudflare.com/ips/).
+    set_real_ip_from 173.245.48.0/20;
+    # ...one line per published IPv4 and IPv6 range...
+    real_ip_header CF-Connecting-IP;
+
+    location = /admin/login {
+        limit_req zone=gabriel_admin_login burst=5 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header Connection "";
         proxy_buffering off;
         proxy_connect_timeout 5s;

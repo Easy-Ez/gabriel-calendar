@@ -31,13 +31,14 @@ Connection states are `active`, `auth_required` and `disconnected`. The timing f
 
 ### Administration
 
-All admin routes use HTTPS Basic authentication with username `admin` and the separate administrator password. Admin POSTs require the service's own origin.
+`GET /admin/login` shows the sign-in form. `POST /admin/login` accepts the form fields `username` (`admin`) and `password`, and on success sets a `__Host-` session cookie (`Secure`, `HttpOnly`, `SameSite=Strict`) that expires after 30 idle minutes or 12 hours. `POST /admin/logout` ends the session. Other admin routes require the session; an anonymous `GET` redirects to the sign-in form and any other anonymous request returns `401`. Admin POSTs require the service's own origin. Failed sign-ins lock the client address after 5 failures within 15 minutes, doubling up to 1 hour, and all sign-ins pause for up to 15 minutes after 50 failures in an hour; a locked request returns `429` with `Retry-After` without checking the password.
 
 - `GET /admin` shows the stored team token and lists connections with masked calendar identifiers, status and last sync time.
-- `POST /admin/password` accepts the form fields `current`, `next` and `confirm`. The new password takes effect immediately and replaces the previous credential, including the initial credential supplied at deployment.
+- `POST /admin/password` accepts the form fields `current`, `next` and `confirm`. The new password takes effect immediately, replaces the previous credential, including the initial credential supplied at deployment, and ends every administrator session. An operator who has lost the password runs `node dist/service/src/main.js reset-admin-password` with the service's `DATABASE_URL` and enters a new one.
 - `POST /admin/token/reveal` shows the current team token. `POST /admin/token/save` accepts a `token` form field to store an encrypted copy of a pre-upgrade token after verifying it against the existing digest. This preserves the token and its enrollment sessions.
 - `POST /admin/token/rotate` generates, encrypts and shows a replacement team token. The previous token and any unredeemed sessions started with it stop working.
 - `POST /admin/connections/{connectionId}/disconnect` disconnects the chosen calendar and revokes its consumer grants.
+- `GET /admin/events` lists retained notifications, newest first, optionally filtered by `connection` and paged with `before` (a notice sequence number). Each row shows the stage timestamps: Google's last-modified time of the event copy, the webhook that triggered the sync (only when exactly one webhook maps to the sync), when the notice was queued, and when the first reader was sent and acknowledged it. Calendars are masked and event titles are not shown.
 
 ### Connection progress and timings
 
@@ -103,7 +104,7 @@ Open the stream with `Accept: text/event-stream` and the bound bearer credential
 
 An error before the stream opens uses the ordinary HTTP error response. An error after it opens is sent as an `error` event with the same JSON error envelope, numeric `status` and optional `retryAfter` in seconds. The server then closes the stream.
 
-Only one reader can use a consumer at a time, including the legacy poll endpoint. The server waits for the ACK through the current batch before sending the next batch. Reconnect with the same consumer and credential to resume from the durable ACK. The HTTP `Last-Event-ID` header does not advance the checkpoint.
+Only one reader can use a consumer at a time, including the legacy poll endpoint. A reader holds a 30-second lease that it renews while open; after a crash the consumer is free again once the lease lapses. Requests are rate limited per SDK credential and per client address, and each process serves a bounded number of streams; both return `429 RATE_LIMITED` with `Retry-After`. The server waits for the ACK through the current batch before sending the next batch. Reconnect with the same consumer and credential to resume from the durable ACK. The HTTP `Last-Event-ID` header does not advance the checkpoint.
 
 ## Events and errors
 
