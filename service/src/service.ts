@@ -5,7 +5,9 @@ import type { Pool, PoolClient } from "pg";
 import { ApiError, digest, locked, log, nonce, Security, transaction, uuid } from "./core.js";
 import type { Connection, Settings } from "./core.js";
 import { classify, Google, GoogleError, optionalScopes, providerError, watchTtl } from "./google.js";
-import type { CalendarEvent, CreateEvent, Feature, FreeBusyQuery, GoogleWrite, Payload, Rsvp, UpdateEvent } from "./google.js";
+import type {
+  CalendarEvent, CreateEvent, EventsQuery, Feature, FreeBusyQuery, GoogleWrite, Payload, Rsvp, UpdateEvent,
+} from "./google.js";
 
 const sessionLifetimeMs = 15 * 60_000;
 const features = Object.entries(optionalScopes) as [Feature, string][];
@@ -17,6 +19,7 @@ const leaseRenewMs = 10_000;
 const deliveryChannel = "gabriel_delivery";
 type Delivery = Payload & {
   schemaVersion: 1; notificationId: string; cursor: string; connectionId: string; observedAt: Date;
+  origin?: "this_consumer" | "other";
 };
 type StreamOutput = { ready(): Promise<void>; send(notice: Delivery): Promise<void>; heartbeat(): Promise<void> };
 const pendingWatchMs = watchTtl * 1000;
@@ -522,14 +525,16 @@ export class CalendarService {
       if (checkpoint < BigInt(expired)) throw new ApiError("CURSOR_EXPIRED");
       // Keep at most one unacknowledged batch in flight.
       if (sent && checkpoint < BigInt(sent)) return [];
-      const { rows } = await db.query<{ seq: string; payload: Payload; observed_at: Date }>(
-        `SELECT seq,payload,observed_at FROM notifications WHERE connection_id=$1 AND seq>$2
+      const { rows } = await db.query<{ seq: string; payload: Payload; observed_at: Date; origin_consumer_id: string | null }>(
+        `SELECT seq,payload,observed_at,origin_consumer_id FROM notifications WHERE connection_id=$1 AND seq>$2
          ORDER BY seq LIMIT $3`, [id, position!.checkpoint, maxBatch]);
       return rows.map(row => ({
         seq: row.seq,
         notice: {
           ...row.payload, schemaVersion: 1 as const, notificationId: `${id}:${row.seq}`,
           cursor: this.security.cursor(consumer, row.seq), connectionId: id, observedAt: row.observed_at,
+          ...(row.payload.type === "connection.gap" ? {} :
+            { origin: row.origin_consumer_id === consumer ? "this_consumer" as const : "other" as const }),
         },
       }));
     });
@@ -633,30 +638,51 @@ export class CalendarService {
     return { events, ...(rows.length > limit ? { nextPageCursor: events.at(-1)!.ref.eventId } : {}) };
   }
 
-  /** Reads the event from Google, so its version reflects changes that produce no notification. */
-  async event(bearer: string, id: string, calendar: string, event: string) {
+  /** Reads Google on request, so results reflect changes that produce no notification. Results are never stored or logged. */
+  private async eventRead<T>(bearer: string, id: string, calendar: string, read: (access: string, calendar: string) => Promise<T>) {
     await this.grant(bearer, id);
     const connection = await this.connection(id);
     this.active(connection);
     if (calendar !== "primary" && calendar !== connection.calendar_id) throw new ApiError("NOT_FOUND");
     try {
-      return await this.withAccess(this.pool, connection, access => this.google.event(access, connection.calendar_id, event));
+      return await this.withAccess(this.pool, connection, access => read(access, connection.calendar_id));
     } catch (error) {
-      if (error instanceof GoogleError) throw providerError(error);
-      throw error;
+      if (!(error instanceof GoogleError)) throw error;
+      // Google rejects a page token that does not belong to the query.
+      if (error.status === 400) throw new ApiError("INVALID_ARGUMENT");
+      throw providerError(error);
     }
+  }
+
+  event(bearer: string, id: string, calendar: string, event: string) {
+    return this.eventRead(bearer, id, calendar, (access, owned) => this.google.event(access, owned, event));
+  }
+
+  events(bearer: string, id: string, calendar: string, query: EventsQuery) {
+    return this.eventRead(bearer, id, calendar, (access, owned) => this.google.events(access, owned, query));
+  }
+
+  /** Remembers which consumer produced a Google revision, so its notification can report the origin. */
+  private async recordWrite(db: PoolClient, id: string, consumer: string, event: CalendarEvent) {
+    const version = event.status === "cancelled" ? null : event.version;
+    if (version === undefined) return;
+    // A lost record only reports the confirmed write's notification as "other".
+    await db.query("INSERT INTO event_writes (connection_id,event_id,version,consumer_id) VALUES ($1,$2,$3,$4)",
+      [id, event.ref.eventId, version, consumer]).catch(() => log({ operation: "event_write", code: "INTERNAL" }));
   }
 
   async rsvp(bearer: string, id: string, calendar: string, event: string, status: Rsvp, version?: string) {
     await this.grant(bearer, id);
     const result = await this.exclusive(id, async db => {
-      await this.grant(bearer, id, undefined, db);
+      const consumer = await this.grant(bearer, id, undefined, db);
       const connection = await this.connection(id, db);
       this.active(connection);
       if (calendar !== connection.calendar_id) throw new ApiError("NOT_FOUND");
       try {
-        return await this.withAccess(db, connection,
+        const confirmed = await this.withAccess(db, connection,
           access => this.google.rsvp(access, calendar, event, status, version));
+        await this.recordWrite(db, id, consumer, confirmed);
+        return confirmed;
       } catch (error) {
         if (error instanceof GoogleError) throw providerError(error);
         throw error;
@@ -671,7 +697,7 @@ export class CalendarService {
   async create(bearer: string, id: string, calendar: string, key: string, input: CreateEvent) {
     await this.grant(bearer, id);
     const result = await this.exclusive(id, async db => {
-      await this.grant(bearer, id, undefined, db);
+      const consumer = await this.grant(bearer, id, undefined, db);
       const connection = await this.connection(id, db);
       this.active(connection);
       if (calendar !== "primary" && calendar !== connection.calendar_id) throw new ApiError("NOT_FOUND");
@@ -702,6 +728,7 @@ export class CalendarService {
       if (!saved.confirmed) {
         await db.query("UPDATE event_creates SET confirmed=true WHERE connection_id=$1 AND key_digest=$2", [id, keyDigest]);
       }
+      await this.recordWrite(db, id, consumer, write.event);
       return write;
     });
     if (!result) throw new ApiError("CONNECTION_BUSY", 1);
@@ -711,14 +738,16 @@ export class CalendarService {
   async manage(bearer: string, id: string, calendar: string, event: string, version: string, notify?: boolean, patch?: UpdateEvent) {
     await this.grant(bearer, id);
     const result = await this.exclusive(id, async db => {
-      await this.grant(bearer, id, undefined, db);
+      const consumer = await this.grant(bearer, id, undefined, db);
       const connection = await this.connection(id, db);
       this.active(connection);
       if (calendar !== connection.calendar_id) throw new ApiError("NOT_FOUND");
       if (!connection.last_sync_at) throw new ApiError("SYNC_PENDING", 2);
       try {
-        return await this.withAccess(db, connection,
+        const write = await this.withAccess(db, connection,
           access => this.google.manage(access, calendar, event, version, { notify, patch }));
+        await this.recordWrite(db, id, consumer, write.event);
+        return write;
       } catch (error) {
         if (error instanceof GoogleError) throw providerError(error);
         throw error;
@@ -745,6 +774,7 @@ export class CalendarService {
         await db.query("DELETE FROM events WHERE connection_id=$1", [id]);
         await db.query("DELETE FROM notifications WHERE connection_id=$1", [id]);
         await db.query("DELETE FROM channels WHERE connection_id=$1", [id]);
+        await db.query("DELETE FROM event_writes WHERE connection_id=$1", [id]);
         await this.wakeDelivery(db, id);
       });
       if (watches.length && connection.status === "active") {
@@ -841,7 +871,7 @@ export class CalendarService {
         "SELECT event_id,snapshot FROM events WHERE connection_id=$1 AND event_id=ANY($2::text[])", [id, ids])
         : { rows: [] };
       const before = new Map(rows.map(row => [row.event_id, row.snapshot]));
-      const notices: { payload: Payload; updated?: string }[] = result.gap
+      const notices: { payload: Payload; updated?: string; origin?: string }[] = result.gap
         ? [{ payload: { type: "connection.gap", reason: "provider_cursor_expired", changedFields: [] } }] : [];
       const live: { event_id: string; pending: boolean; snapshot: CalendarEvent }[] = [];
       const cancelled: string[] = [];
@@ -850,6 +880,20 @@ export class CalendarService {
         if (notice) notices.push({ payload: notice, updated: after.updatedAt });
         if (after.event.status === "cancelled") cancelled.push(eventId);
         else live.push({ event_id: eventId, pending: after.pending, snapshot: after.event });
+      }
+      const noticed = notices.flatMap(({ payload }) => payload.type === "connection.gap" ? [] : [payload.event]);
+      if (noticed.length) {
+        // A notice has this origin only when Google reports exactly the revision that consumer's write produced.
+        const { rows: writes } = await db.query<{ event_id: string; version: string | null; consumer_id: string }>(
+          `SELECT DISTINCT ON (event_id,version) event_id,version,consumer_id FROM event_writes
+           WHERE connection_id=$1 AND event_id=ANY($2::text[]) ORDER BY event_id,version,written_at DESC`,
+          [id, noticed.map(event => event.ref.eventId)]);
+        const writers = new Map(writes.map(write => [`${write.event_id}\n${write.version ?? ""}`, write.consumer_id]));
+        for (const notice of notices) {
+          if (notice.payload.type === "connection.gap") continue;
+          const { event } = notice.payload;
+          notice.origin = writers.get(`${event.ref.eventId}\n${event.status === "cancelled" ? "" : event.version ?? "-"}`);
+        }
       }
       if (result.gap) {
         await db.query("DELETE FROM events WHERE connection_id=$1 AND NOT (event_id=ANY($2::text[]))", [id, ids]);
@@ -874,9 +918,9 @@ export class CalendarService {
         const duringSync = BigInt(position!.webhook_count) - BigInt(connection.webhook_count);
         const webhookAt = !result.gap && beforeSync === 1n && duringSync === 0n ? connection.last_webhook_at : null;
         await db.query(
-          `INSERT INTO notifications
-             (connection_id,payload,google_updated_at,source_webhook_at,webhooks_before_sync,webhooks_during_sync,sync_notice_count)
-           SELECT $1,value->'payload',(value->>'updated')::timestamptz,$3,$4,$5,$6
+          `INSERT INTO notifications (connection_id,payload,google_updated_at,source_webhook_at,webhooks_before_sync,
+             webhooks_during_sync,sync_notice_count,origin_consumer_id)
+           SELECT $1,value->'payload',(value->>'updated')::timestamptz,$3,$4,$5,$6,(value->>'origin')::uuid
            FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS input(value,position)
            ORDER BY position`, [id, JSON.stringify(notices), webhookAt, beforeSync.toString(), duringSync.toString(), notices.length]);
         await this.wakeDelivery(db, id);
@@ -975,6 +1019,8 @@ export class CalendarService {
           }
         }
         await db.query("DELETE FROM channels WHERE expires_at<=now()");
+        await db.query("DELETE FROM event_writes WHERE written_at<=now()-$1::bigint*interval '1 millisecond'",
+          [this.config.retentionMs]);
         await db.query("DELETE FROM connect_sessions WHERE expires_at<=now()-interval '15 minutes'");
       });
     } finally {

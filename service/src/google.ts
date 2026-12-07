@@ -21,6 +21,7 @@ export type UpdateEvent = { title?: string; time?: { start: string; end: string 
 type ResponseStatus = Rsvp | "needsAction";
 export type EventTime = { date: string; timeZone?: string } | { dateTime: string; timeZone?: string };
 export interface EventRef { calendarId: string; eventId: string }
+export interface Person { email?: string; displayName?: string; self?: true }
 export interface CalendarEvent {
   ref: EventRef;
   status: "confirmed" | "tentative" | "cancelled";
@@ -32,7 +33,30 @@ export interface CalendarEvent {
   myResponse?: ResponseStatus;
   recurringEventId?: string;
   originalStartTime?: EventTime;
+  organizer?: Person;
+  /** Guests Google lists on this copy, excluding rooms and other resources. */
+  attendeeCount?: number;
 }
+export interface Attendee {
+  email: string; displayName?: string; responseStatus: ResponseStatus;
+  optional?: true; self?: true; resource?: true; organizer?: true;
+}
+export interface EntryPoint { type: string; uri: string; label?: string }
+export interface Attachment { fileUrl: string; title?: string; mimeType?: string }
+/** The full event Google reports on request. It is never stored. */
+export interface EventDetails extends CalendarEvent {
+  creator?: Person;
+  attendees?: Attendee[];
+  attendeesOmitted?: true;
+  description?: string;
+  htmlLink?: string;
+  hangoutLink?: string;
+  conference?: { name?: string; entryPoints: EntryPoint[] };
+  attachments?: Attachment[];
+  eventType?: string;
+  transparency?: "opaque" | "transparent";
+}
+export type EventsQuery = { timeMin: string; timeMax: string; q?: string; pageCursor?: string; limit: number };
 export type GoogleWrite = { event: CalendarEvent; googleConfirmedAt?: number };
 export type FreeBusyQuery = { timeMin: string; timeMax: string; calendars: string[] };
 export interface Room {
@@ -188,7 +212,8 @@ function eventTime(value: unknown): EventTime | undefined {
   throw malformed();
 }
 
-const cleanText = (value: string) => value.slice(0, 8192).toWellFormed().replaceAll("\0", "\ufffd");
+const clean = (value: string, max: number) => value.slice(0, max).toWellFormed().replaceAll("\0", "\ufffd");
+const cleanText = (value: string) => clean(value, 8192);
 
 function selfAttendee(input: Record<string, unknown>) {
   if (input.attendees === undefined) return undefined;
@@ -221,14 +246,104 @@ export function observe(calendar: string, value: unknown): Observed {
   if (end) event.end = end;
   const self = selfAttendee(input);
   const reply = self?.responseStatus;
-  if (reply === "accepted" || reply === "tentative" || reply === "declined" || reply === "needsAction") {
-    event.myResponse = reply;
-  }
+  if (responseStatus(reply)) event.myResponse = reply;
+  const organizer = person(input.organizer);
+  if (organizer) event.organizer = organizer;
+  event.attendeeCount = Array.isArray(input.attendees)
+    ? input.attendees.filter(value => record(value)?.resource !== true).length : 0;
   return {
     event,
     pending: event.myResponse === "needsAction" && self?.organizer !== true && record(input.organizer)?.self !== true,
     ...stamp,
   };
+}
+
+const responseStatus = (value: unknown): value is ResponseStatus =>
+  value === "accepted" || value === "tentative" || value === "declined" || value === "needsAction";
+const email = (value: unknown): value is string => text(value, 512) && !/[\x00-\x20\x7f]/.test(value);
+const link = (value: unknown): value is string =>
+  text(value, 4096) && /^https:\/\/[^\s\x00-\x1f\x7f]+$/.test(value);
+
+function person(value: unknown): Person | undefined {
+  const input = record(value);
+  if (!input) return undefined;
+  const result: Person = {};
+  if (email(input.email)) result.email = input.email;
+  if (text(input.displayName, 1024)) result.displayName = cleanText(input.displayName);
+  if (input.self === true) result.self = true;
+  return Object.keys(result).length ? result : undefined;
+}
+
+function attendee(value: unknown): Attendee | undefined {
+  const input = record(value);
+  if (!input || !email(input.email)) return undefined;
+  const result: Attendee = { email: input.email,
+    responseStatus: responseStatus(input.responseStatus) ? input.responseStatus : "needsAction" };
+  if (text(input.displayName, 1024)) result.displayName = cleanText(input.displayName);
+  for (const flag of ["optional", "self", "resource", "organizer"] as const) {
+    if (input[flag] === true) result[flag] = true;
+  }
+  return result;
+}
+
+function conference(value: unknown) {
+  const input = record(value);
+  if (!input || !Array.isArray(input.entryPoints)) return undefined;
+  const entryPoints = input.entryPoints.slice(0, 50).flatMap((item): EntryPoint[] => {
+    const entry = record(item);
+    if (!entry || !text(entry.entryPointType, 64) || !text(entry.uri, 4096) ||
+        !/^[a-z][a-z0-9+.-]*:[^\s\x00-\x1f\x7f]+$/i.test(entry.uri)) return [];
+    return [{ type: entry.entryPointType, uri: entry.uri,
+      ...(text(entry.label, 1024) ? { label: cleanText(entry.label) } : {}) }];
+  });
+  const name = record(input.conferenceSolution)?.name;
+  return { ...(text(name, 1024) ? { name: cleanText(name) } : {}), entryPoints };
+}
+
+/** Requested from Google for reads that return the full event. */
+const detailFields = "id,status,etag,summary,location,start,end,recurringEventId,originalStartTime,organizer," +
+  "creator,attendees(email,displayName,responseStatus,optional,self,resource,organizer),attendeesOmitted," +
+  "description,htmlLink,hangoutLink,conferenceData(conferenceSolution(name),entryPoints(entryPointType,uri,label))," +
+  "attachments(fileUrl,title,mimeType),eventType,transparency";
+
+export function details(calendar: string, value: unknown): EventDetails {
+  const { event } = observe(calendar, value);
+  if (event.status === "cancelled") return event;
+  const input = record(value)!;
+  const result: EventDetails = { ...event };
+  const creator = person(input.creator);
+  if (creator) result.creator = creator;
+  result.attendees = (Array.isArray(input.attendees) ? input.attendees : [])
+    .flatMap(item => attendee(item) ?? []);
+  if (input.attendeesOmitted === true) result.attendeesOmitted = true;
+  if (typeof input.description === "string") result.description = clean(input.description, 65_536);
+  if (link(input.htmlLink)) result.htmlLink = input.htmlLink;
+  if (link(input.hangoutLink)) result.hangoutLink = input.hangoutLink;
+  const meeting = conference(input.conferenceData);
+  if (meeting) result.conference = meeting;
+  result.attachments = (Array.isArray(input.attachments) ? input.attachments.slice(0, 100) : []).flatMap(item => {
+    const file = record(item);
+    if (!file || !link(file.fileUrl)) return [];
+    return [{ fileUrl: file.fileUrl, ...(text(file.title, 1024) ? { title: cleanText(file.title) } : {}),
+      ...(text(file.mimeType, 255) && /^[\x21-\x7e]+$/.test(file.mimeType) ? { mimeType: file.mimeType } : {}) }];
+  });
+  result.eventType = text(input.eventType, 64) && /^[A-Za-z]+$/.test(input.eventType) ? input.eventType : "default";
+  result.transparency = input.transparency === "transparent" ? "transparent" : "opaque";
+  return result;
+}
+
+export function eventsQuery(input: { timeMin: unknown; timeMax: unknown; q: unknown; pageCursor: unknown }, limit: number):
+  EventsQuery {
+  const { start, end } = writeRange({ start: input.timeMin, end: input.timeMax });
+  const { q, pageCursor } = input;
+  if (q !== undefined && (!text(q, 1024) || !q.trim() || !q.isWellFormed() || /[\x00-\x1f\x7f]/.test(q))) {
+    throw new ApiError("INVALID_ARGUMENT");
+  }
+  if (pageCursor !== undefined && (!text(pageCursor, 4096) || !/^[\x21-\x7e]+$/.test(pageCursor))) {
+    throw new ApiError("INVALID_ARGUMENT");
+  }
+  return { timeMin: start, timeMax: end, limit, ...(q === undefined ? {} : { q }),
+    ...(pageCursor === undefined ? {} : { pageCursor }) };
 }
 
 const tracked = ["status", "title", "start", "end", "location", "myResponse", "recurringEventId", "originalStartTime"] as const;
@@ -347,9 +462,26 @@ export class Google {
   }
 
   async event(access: string, calendar: string, id: string) {
-    const event = observe(calendar, await this.calendar(access, `/calendars/${encoded(calendar)}/events/${encoded(id)}`)).event;
+    const params = new URLSearchParams({ fields: detailFields });
+    const event = details(calendar, await this.calendar(access, `/calendars/${encoded(calendar)}/events/${encoded(id)}?${params}`));
     if (event.ref.eventId !== id) throw malformed();
     return event;
+  }
+
+  /** One page of expanded event instances overlapping the range, in start order. */
+  async events(access: string, calendar: string, query: EventsQuery) {
+    const params = new URLSearchParams({ singleEvents: "true", orderBy: "startTime", timeMin: query.timeMin,
+      timeMax: query.timeMax, maxResults: String(query.limit), fields: `nextPageToken,items(${detailFields})` });
+    if (query.q !== undefined) params.set("q", query.q);
+    if (query.pageCursor !== undefined) params.set("pageToken", query.pageCursor);
+    const result = record(await this.calendar(access, `/calendars/${encoded(calendar)}/events?${params}`));
+    if (!result || (result.items !== undefined && (!Array.isArray(result.items) || result.items.length > query.limit))) {
+      throw malformed();
+    }
+    const events = ((result.items as unknown[] | undefined) ?? []).map(item => details(calendar, item));
+    if (result.nextPageToken === undefined) return { events };
+    if (!text(result.nextPageToken, 4096) || !/^[\x21-\x7e]+$/.test(result.nextPageToken)) throw malformed();
+    return { events, nextPageCursor: result.nextPageToken };
   }
 
   async readCopy(access: string, calendar: string, id: string, deadline: AbortSignal) {

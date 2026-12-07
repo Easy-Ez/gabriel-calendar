@@ -69,7 +69,8 @@ SDK v0.5 needs a service with migration 014 for new authorizations. Saved consum
 | Register a handler | `client.on(type, handler)` returns an unsubscribe function |
 | Start and stop SSE | `await client.start()` and `await client.stop()` |
 | List pending invitations | `await client.events.listInvitations({ calendarId, pageCursor, limit })` |
-| Read an event's current version | `await client.events.get(ref)` |
+| List events in a time range | `await client.events.list({ timeMin, timeMax, q, pageCursor, limit })` |
+| Read an event with its guests, description and links | `await client.events.get(ref)` |
 | Reply to an invitation | `await client.events.rsvp(ref, status, { ifMatch })` |
 | Create an event | `await client.events.create("primary", input, { idempotencyKey, notifyGuests })` |
 | Update or cancel | `await client.events.update(ref, patch, { ifMatch, notifyGuests })` or `await client.events.cancel(ref, { ifMatch, notifyGuests })` |
@@ -106,5 +107,26 @@ if (free) {
   }, { idempotencyKey: "planning-2030-01-03" });
 }
 ```
+
+## Tests without network access
+
+`gabriel-calendar/testing` exports `FakeCalendarService`, an in-memory service that runs the SDK over the real wire protocol. Seed events, push notifications, script errors and check acknowledgements:
+
+```js
+import { CalendarClient } from "gabriel-calendar";
+import { FakeCalendarService } from "gabriel-calendar/testing";
+
+const fake = new FakeCalendarService({ features: ["freebusy"] });
+fake.putEvent({ ref: { eventId: "standup" }, title: "Standup",
+  start: { dateTime: "2030-01-03T09:00:00Z" }, end: { dateTime: "2030-01-03T09:15:00Z" } });
+const client = new CalendarClient(fake.clientOptions());
+client.on("invitation.received", handleInvitation);
+await client.start();
+const notice = fake.notify({ type: "invitation.received", event: fake.getEvent("standup") });
+fake.failNext("ack", { code: "PROVIDER_UNAVAILABLE" });
+// After the handler runs, fake.acknowledged includes notice.notificationId.
+```
+
+Writes through the client queue a notification with `origin: "this_consumer"`, as the service does after its next sync. Pass `fetch` in `ClientOptions` to use any other HTTP layer.
 
 [SDK method reference](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-surface) · [Client examples](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-examples) · [Service operator setup](https://github.com/Easy-Ez/gabriel-calendar/blob/main/docs/zh-CN/testing.md)

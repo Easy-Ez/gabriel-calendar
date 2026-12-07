@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError, calendarId, callbackPath, clientAddress, digest, eventId, log, opaque, record, text, uuid, webhookPath } from "./core.js";
-import { createInput, freeBusyInput, guestNotification, responses, updateInput, validVersion } from "./google.js";
+import { createInput, eventsQuery, freeBusyInput, guestNotification, responses, updateInput, validVersion } from "./google.js";
 import type { Feature, GoogleWrite, Rsvp } from "./google.js";
 import type { CalendarService } from "./service.js";
 import { admin } from "./admin.js";
@@ -189,12 +189,19 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
       return writeReply(await service.create(credential, id, calendar, key, input), 201);
     }
     if (parts.length === 7 && method === "GET") {
-      const params = query(url, ["rsvp", "pageCursor", "limit"]);
+      const params = query(url, ["rsvp", "pageCursor", "limit", "timeMin", "timeMax", "q"]);
       const cursor = params.get("pageCursor");
-      if (params.get("rsvp") !== "needsAction" || (cursor !== null && !eventId.test(cursor))) {
+      const limit = integer(params.get("limit"), 50, 1, 100);
+      if (!params.has("rsvp")) {
+        const optional = (name: string) => params.get(name) ?? undefined;
+        return ok(await service.events(credential, id, calendar, eventsQuery({ timeMin: optional("timeMin"),
+          timeMax: optional("timeMax"), q: optional("q"), pageCursor: optional("pageCursor") }, limit)));
+      }
+      if (params.get("rsvp") !== "needsAction" || params.has("timeMin") || params.has("timeMax") || params.has("q") ||
+          (cursor !== null && !eventId.test(cursor))) {
         throw new ApiError("INVALID_ARGUMENT");
       }
-      return ok(await service.invitations(credential, id, calendar, cursor ?? "", integer(params.get("limit"), 50, 1, 100)));
+      return ok(await service.invitations(credential, id, calendar, cursor ?? "", limit));
     }
     if (parts.length === 8 && method === "GET") {
       query(url, []);
