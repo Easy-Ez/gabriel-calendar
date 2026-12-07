@@ -4,6 +4,8 @@ export type CalendarType = typeof calendarTypes[number];
 export type Rsvp = typeof rsvpStatuses[number];
 export interface EventRef { calendarId: string; eventId: string }
 export type EventTime = ({ date: string } | { dateTime: string }) & { timeZone?: string };
+export type ResponseStatus = Rsvp | "needsAction";
+export interface Person { email?: string; displayName?: string; self?: true }
 export interface CalendarEvent {
   ref: EventRef;
   status: "confirmed" | "tentative" | "cancelled";
@@ -12,9 +14,33 @@ export interface CalendarEvent {
   start?: EventTime;
   end?: EventTime;
   location?: string;
-  myResponse?: Rsvp | "needsAction";
+  myResponse?: ResponseStatus;
   recurringEventId?: string;
   originalStartTime?: EventTime;
+  organizer?: Person;
+  /** Guests Google lists on the linked calendar's copy, excluding rooms and other resources. */
+  attendeeCount?: number;
+}
+export interface Attendee {
+  email: string; displayName?: string; responseStatus: ResponseStatus;
+  optional?: true; self?: true; resource?: true; organizer?: true;
+}
+export interface ConferenceEntryPoint { type: string; uri: string; label?: string }
+export interface Attachment { fileUrl: string; title?: string; mimeType?: string }
+/** The full event Google reports when it is read. Cancelled events carry only the snapshot fields. */
+export interface EventDetails extends CalendarEvent {
+  creator?: Person;
+  attendees?: Attendee[];
+  /** Google left out other guests, for example because the organizer hides the guest list. */
+  attendeesOmitted?: true;
+  description?: string;
+  htmlLink?: string;
+  hangoutLink?: string;
+  conference?: { name?: string; entryPoints: ConferenceEntryPoint[] };
+  attachments?: Attachment[];
+  /** Google's event type, such as `default`, `focusTime`, `outOfOffice` or `workingLocation`. */
+  eventType?: string;
+  transparency?: "opaque" | "transparent";
 }
 interface Delivery {
   schemaVersion: 1;
@@ -26,6 +52,8 @@ interface Delivery {
 }
 export type CalendarNotification<T extends CalendarType = CalendarType> = Delivery & {
   type: T; ref: EventRef; event: CalendarEvent; reason?: "provider_cancelled_or_removed";
+  /** `this_consumer` when Google reports exactly the revision this consumer's confirmed write produced. */
+  origin: "this_consumer" | "other";
 };
 export type ProviderGap = Delivery & { type: "connection.gap"; reason: "provider_cursor_expired" };
 export interface Room {
@@ -95,6 +123,16 @@ function checkTime(value: unknown) {
     (typeof item.timeZone === "string" && item.timeZone.length >= 1 && item.timeZone.length <= 128));
 }
 
+const responseStatuses = ["needsAction", ...rsvpStatuses];
+const optionalTrue = (value: unknown) => value === undefined || value === true;
+const optionalString = (value: unknown, max: number) =>
+  value === undefined || (typeof value === "string" && value.length >= 1 && value.length <= max);
+
+function checkPerson(value: unknown) {
+  const person = object(value);
+  requireValid(optionalString(person.email, 512) && optionalString(person.displayName, 8192) && optionalTrue(person.self));
+}
+
 function checkRef(value: unknown): asserts value is EventRef {
   const ref = object(value);
   requireValid(matches(ref.calendarId, calendarPattern) && matches(ref.eventId, eventPattern));
@@ -114,7 +152,39 @@ export function decodeEvent(value: unknown): CalendarEvent {
   requireValid(item.myResponse === undefined || item.myResponse === "needsAction" ||
     rsvpStatuses.includes(item.myResponse as Rsvp));
   requireValid(item.recurringEventId === undefined || matches(item.recurringEventId, eventPattern));
+  if (item.organizer !== undefined) checkPerson(item.organizer);
+  requireValid(item.attendeeCount === undefined ||
+    (Number.isSafeInteger(item.attendeeCount) && (item.attendeeCount as number) >= 0));
   return item as unknown as CalendarEvent;
+}
+
+export function decodeEventDetails(value: unknown): EventDetails {
+  const item = object(decodeEvent(value));
+  if (item.creator !== undefined) checkPerson(item.creator);
+  requireValid(item.attendees === undefined || (Array.isArray(item.attendees) && item.attendees.every(entry => {
+    const attendee = object(entry);
+    return optionalString(attendee.email, 512) && attendee.email !== undefined &&
+      responseStatuses.includes(attendee.responseStatus as string) && optionalString(attendee.displayName, 8192) &&
+      ["optional", "self", "resource", "organizer"].every(flag => optionalTrue(attendee[flag]));
+  })));
+  requireValid(optionalTrue(item.attendeesOmitted) && (item.description === undefined || typeof item.description === "string") &&
+    ["htmlLink", "hangoutLink"].every(field => optionalString(item[field], 4096)) &&
+    optionalString(item.eventType, 64) &&
+    (item.transparency === undefined || item.transparency === "opaque" || item.transparency === "transparent"));
+  if (item.conference !== undefined) {
+    const conference = object(item.conference);
+    requireValid(optionalString(conference.name, 8192) && Array.isArray(conference.entryPoints) &&
+      conference.entryPoints.every(entry => {
+        const point = object(entry);
+        return requiredText(point.type, 64) && requiredText(point.uri, 4096) && optionalString(point.label, 8192);
+      }));
+  }
+  requireValid(item.attachments === undefined || (Array.isArray(item.attachments) && item.attachments.every(entry => {
+    const attachment = object(entry);
+    return requiredText(attachment.fileUrl, 4096) && optionalString(attachment.title, 8192) &&
+      optionalString(attachment.mimeType, 255);
+  })));
+  return item as unknown as EventDetails;
 }
 
 const requiredText = (value: unknown, max: number) => typeof value === "string" && value.length >= 1 && value.length <= max;
@@ -159,7 +229,7 @@ export function decodeNotification(value: unknown, connectionId?: string): Notif
     new Set(item.changedFields).size === item.changedFields.length);
   if (item.type === "connection.gap") {
     requireValid(item.reason === "provider_cursor_expired" && item.ref === undefined && item.event === undefined &&
-      item.changedFields.length === 0);
+      item.origin === undefined && item.changedFields.length === 0);
   } else {
     requireValid(calendarTypes.includes(item.type as CalendarType) && item.changedFields.length > 0);
     checkRef(item.ref);
@@ -167,6 +237,7 @@ export function decodeNotification(value: unknown, connectionId?: string): Notif
     requireValid(event.ref.calendarId === item.ref.calendarId && event.ref.eventId === item.ref.eventId);
     requireValid(item.type === "event.cancelled" ? item.reason === "provider_cancelled_or_removed" &&
       event.status === "cancelled" : item.reason === undefined && event.status !== "cancelled");
+    requireValid(item.origin === "this_consumer" || item.origin === "other");
   }
   return item as unknown as Notification;
 }

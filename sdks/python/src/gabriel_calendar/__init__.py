@@ -11,7 +11,7 @@ import re
 import webbrowser
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 from urllib.parse import quote, urlencode
@@ -20,15 +20,17 @@ import httpx
 
 from ._wire import (
     CALENDAR_ID, CREDENTIAL, EVENT_ID, RSVP_STATUSES, SCOPE, UUID, VERSION,
-    Building, BusyPeriod, CalendarBusy, CalendarError, CalendarEvent, EventRef, EventTime, FreeBusyError,
-    FreeBusyResult, Notification, Room, Rsvp, decode_building, decode_event, decode_free_busy,
-    decode_notification, decode_room, matches, object_value, require, validated_url,
+    Attachment, Attendee, Building, BusyPeriod, CalendarBusy, CalendarError, CalendarEvent, Conference,
+    ConferenceEntryPoint, EventDetails, EventRef, EventTime, FreeBusyError, FreeBusyResult, Notification, Person, Room,
+    Rsvp, decode_building, decode_event, decode_event_details, decode_free_busy, decode_notification, decode_room,
+    matches, object_value, require, validated_url,
 )
 
 __all__ = [
-    "Building", "BusyPeriod", "CalendarBusy", "CalendarClient", "CalendarError", "CalendarEvent", "CalendarFeature", "EventRef",
-    "EventTime", "FreeBusyError", "FreeBusyResult", "Grant", "InvitationPage", "LifecycleEvent", "Notification",
-    "Room", "Rsvp", "decode_notification",
+    "Attachment", "Attendee", "Building", "BusyPeriod", "CalendarBusy", "CalendarClient", "CalendarError", "CalendarEvent",
+    "CalendarFeature", "Conference", "ConferenceEntryPoint", "EventDetails", "EventPage", "EventRef", "EventTime",
+    "FreeBusyError", "FreeBusyResult", "Grant", "InvitationPage", "LifecycleEvent", "Notification", "Person", "Room",
+    "Rsvp", "decode_notification",
 ]
 
 Credential = Callable[[], str | Awaitable[str]]
@@ -62,6 +64,15 @@ class LifecycleEvent:
 class InvitationPage:
     events: list[CalendarEvent]
     next_page_cursor: str | None = None
+
+
+@dataclass(frozen=True)
+class EventPage:
+    events: list[EventDetails]
+    next_page_cursor: str | None = None
+
+
+_PAGE_CURSOR = re.compile(r"[\x21-\x7e]{1,4096}")
 
 
 Handler = Callable[[Notification | LifecycleEvent], None | Awaitable[None]]
@@ -105,9 +116,19 @@ def _checked_response(response: httpx.Response) -> Any:
     return payload
 
 
+@asynccontextmanager
+async def _transport(custom: httpx.AsyncBaseTransport | None) -> AsyncIterator[httpx.AsyncBaseTransport]:
+    if custom is not None:
+        yield custom
+        return
+    async with httpx.AsyncHTTPTransport(trust_env=False) as transport:
+        yield transport
+
+
 async def _request(
     base: str, path: str, get_credential: Credential, *, method: str = "GET",
     body: dict[str, Any] | None = None, if_match: str | None = None, idempotency_key: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any] | None:
     headers = {"Authorization": await _authorization(get_credential)}
     if if_match is not None:
@@ -116,9 +137,9 @@ async def _request(
         headers["Idempotency-Key"] = idempotency_key
     try:
         # Use HTTPX's transport directly so its client logger does not record calendar IDs in URLs.
-        async with asyncio.timeout(35), httpx.AsyncHTTPTransport(trust_env=False) as transport:
+        async with asyncio.timeout(35), _transport(transport) as sender:
             request = httpx.Request(method, base + path, headers=headers, json=body)
-            response = await transport.handle_async_request(request)
+            response = await sender.handle_async_request(request)
             try:
                 await response.aread()
             finally:
@@ -130,10 +151,12 @@ async def _request(
     return object_value(_checked_response(response))
 
 
-async def _stream(base: str, path: str, get_credential: Credential) -> AsyncIterator[tuple[str, str]]:
+async def _stream(
+    base: str, path: str, get_credential: Credential, custom: httpx.AsyncBaseTransport | None = None,
+) -> AsyncIterator[tuple[str, str]]:
     headers = {"Authorization": await _authorization(get_credential), "Accept": "text/event-stream"}
     try:
-        async with httpx.AsyncHTTPTransport(trust_env=False) as transport:
+        async with _transport(custom) as transport:
             async with asyncio.timeout(35):
                 response = await transport.handle_async_request(httpx.Request("GET", base + path, headers=headers))
             try:
@@ -213,8 +236,10 @@ def _validate_features(features: Sequence[CalendarFeature]) -> list[CalendarFeat
 
 
 async def _await_consent(base: str, endpoint: str, credential: Credential, features: list[CalendarFeature],
-                         open_browser: Browser | None) -> tuple[str, str, str]:
-    session = object_value(await _request(base, endpoint, credential, method="POST", body={"features": features}))
+                         open_browser: Browser | None,
+                         transport: httpx.AsyncBaseTransport | None = None) -> tuple[str, str, str]:
+    session = object_value(await _request(base, endpoint, credential, method="POST", body={"features": features},
+                                          transport=transport))
     accepted = session.get("requestedFeatures")
     if not isinstance(accepted, list):
         raise CalendarError("SELECTIVE_OAUTH_UNSUPPORTED")
@@ -224,7 +249,7 @@ async def _await_consent(base: str, endpoint: str, credential: Credential, featu
     path = f"/v1/connect-sessions/{session['sessionId']}"
     await _result((open_browser or _open_browser)(validated_url(session.get("authorizationUrl"))))
     while True:
-        result = object_value(await _request(base, path, lambda: session_credential))
+        result = object_value(await _request(base, path, lambda: session_credential, transport=transport))
         if result.get("status") == "failed":
             raise CalendarError("CONSENT_FAILED")
         if result.get("status") == "connected":
@@ -266,7 +291,8 @@ class _Events:
     async def create(
         self, calendar_id: str, *, title: str, start: str, end: str, idempotency_key: str,
         show_as: Literal["busy", "free"] | None = None,
-        guests: list[str] | None = None, notify_guests: bool | None = None, rooms: list[str] | None = None,
+        guests: builtins.list[str] | None = None, notify_guests: bool | None = None,
+        rooms: builtins.list[str] | None = None,
     ) -> CalendarEvent:
         """``rooms`` takes room resource emails from ``rooms.list()`` and adds them as resource attendees."""
         require(
@@ -290,8 +316,8 @@ class _Events:
             body["notifyGuests"] = notify_guests
         if rooms is not None:
             body["rooms"] = rooms
-        event = decode_event(await _request(
-            self._client._base, path, self._client._credential, method="POST", body=body, idempotency_key=idempotency_key,
+        event = decode_event(await self._client._call(
+            path, method="POST", body=body, idempotency_key=idempotency_key,
         ))
         require(calendar_id == "primary" or calendar_id == event.ref.calendar_id)
         return event
@@ -321,22 +347,47 @@ class _Events:
         body: dict[str, Any] = dict(patch or {})
         if notify_guests is not None:
             body["notifyGuests"] = notify_guests
-        event = decode_event(await _request(
-            self._client._base, path if updating else path + "/cancel", self._client._credential,
+        event = decode_event(await self._client._call(
+            path if updating else path + "/cancel",
             method="PATCH" if updating else "POST", body=body, if_match=if_match,
         ))
         require(event.ref == ref and (event.status != "cancelled" and event.version is not None
                                       if updating else event.status == "cancelled"))
         return event
 
-    async def get(self, ref: EventRef) -> CalendarEvent:
+    async def get(self, ref: EventRef) -> EventDetails:
         """Reads the event from Google, including a version changed by guest replies or room bookings."""
         require(isinstance(ref, EventRef) and matches(ref.calendar_id, CALENDAR_ID) and matches(ref.event_id, EVENT_ID),
                 "INVALID_ARGUMENT")
         path = f"{self._client._path}/calendars/{quote(ref.calendar_id, safe='')}/events/{quote(ref.event_id, safe='')}"
-        event = decode_event(await _request(self._client._base, path, self._client._credential))
+        event = decode_event_details(await self._client._call(path))
         require(ref.calendar_id in ("primary", event.ref.calendar_id) and event.ref.event_id == ref.event_id)
         return event
+
+    async def list(
+        self, *, time_min: str, time_max: str, calendar_id: str = "primary", q: str | None = None,
+        page_cursor: str | None = None, limit: int | None = None,
+    ) -> EventPage:
+        """Expanded event instances that overlap the range, in start order, including declined ones."""
+        require(matches(calendar_id, CALENDAR_ID) and isinstance(time_min, str) and isinstance(time_max, str)
+                and (q is None or isinstance(q, str)) and (page_cursor is None or matches(page_cursor, _PAGE_CURSOR))
+                and (limit is None or type(limit) is int and 1 <= limit <= 100), "INVALID_ARGUMENT")
+        query = {"timeMin": time_min, "timeMax": time_max}
+        if q is not None:
+            query["q"] = q
+        if page_cursor is not None:
+            query["pageCursor"] = page_cursor
+        if limit is not None:
+            query["limit"] = str(limit)
+        path = f"{self._client._path}/calendars/{quote(calendar_id, safe='')}/events?{urlencode(query)}"
+        result = object_value(await self._client._call(path))
+        events = result.get("events")
+        next_cursor = result.get("nextPageCursor")
+        require(isinstance(events, builtins.list) and len(events) <= 100
+                and ("nextPageCursor" not in result or matches(next_cursor, _PAGE_CURSOR)))
+        details = [decode_event_details(event) for event in events]
+        require(all(calendar_id in ("primary", event.ref.calendar_id) for event in details))
+        return EventPage(details, next_cursor)
 
     async def list_invitations(
         self, *, calendar_id: str = "primary", page_cursor: str | None = None, limit: int | None = None,
@@ -349,8 +400,8 @@ class _Events:
             and status in RSVP_STATUSES and (if_match is None or matches(if_match, VERSION)), "INVALID_ARGUMENT",
         )
         path = f"{self._client._path}/calendars/{quote(ref.calendar_id, safe='')}/events/{quote(ref.event_id, safe='')}/rsvp"
-        event = decode_event(await _request(
-            self._client._base, path, self._client._credential, method="PUT", body={"status": status}, if_match=if_match,
+        event = decode_event(await self._client._call(
+            path, method="PUT", body={"status": status}, if_match=if_match,
         ))
         require(event.ref == ref)
         return event
@@ -363,14 +414,14 @@ class _Rooms:
         self._client = client
 
     async def list(self) -> builtins.list[Room]:
-        result = object_value(await _request(self._client._base, f"{self._client._path}/rooms", self._client._credential))
+        result = object_value(await self._client._call(f"{self._client._path}/rooms"))
         rooms = result.get("rooms")
         require(isinstance(rooms, list))
         return [decode_room(room) for room in rooms]
 
     async def list_buildings(self) -> builtins.list[Building]:
-        result = object_value(await _request(
-            self._client._base, f"{self._client._path}/buildings", self._client._credential,
+        result = object_value(await self._client._call(
+            f"{self._client._path}/buildings",
         ))
         buildings = result.get("buildings")
         require(isinstance(buildings, list))
@@ -387,19 +438,24 @@ class _FreeBusy:
         require(isinstance(time_min, str) and isinstance(time_max, str) and isinstance(calendars, list)
                 and 1 <= len(calendars) <= 50 and all(matches(calendar, CALENDAR_ID) for calendar in calendars),
                 "INVALID_ARGUMENT")
-        return decode_free_busy(await _request(
-            self._client._base, f"{self._client._path}/freebusy", self._client._credential, method="POST",
+        return decode_free_busy(await self._client._call(
+            f"{self._client._path}/freebusy", method="POST",
             body={"timeMin": time_min, "timeMax": time_max, "calendars": calendars},
         ))
 
 
 class CalendarClient:
-    def __init__(self, *, base_url: str, connection_id: str, consumer_id: str, get_credential: Credential) -> None:
+    """``transport`` replaces the HTTP transport, for example with ``FakeCalendarService.transport`` in tests."""
+
+    def __init__(self, *, base_url: str, connection_id: str, consumer_id: str, get_credential: Credential,
+                 transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._base = validated_url(base_url, origin_only=True)
-        require(matches(connection_id, UUID) and matches(consumer_id, UUID) and callable(get_credential), "INVALID_ARGUMENT")
+        require(matches(connection_id, UUID) and matches(consumer_id, UUID) and callable(get_credential)
+                and (transport is None or isinstance(transport, httpx.AsyncBaseTransport)), "INVALID_ARGUMENT")
         self.connection_id = connection_id
         self.consumer_id = consumer_id
         self._credential = get_credential
+        self._transport = transport
         self._path = f"/v1/connections/{connection_id}"
         self._reader = f"{self._path}/consumers/{consumer_id}"
         self.events = _Events(self)
@@ -410,12 +466,16 @@ class CalendarClient:
         self._processed_order: deque[str] = deque()
         self._run: _Run | None = None
 
+    async def _call(self, path: str, **options: Any) -> dict[str, Any] | None:
+        return await _request(self._base, path, self._credential, transport=self._transport, **options)
+
     @classmethod
     async def connect(
         cls, *, base_url: str, token: str,
         features: Sequence[CalendarFeature] = (),
         open_browser: Browser | None = None,
         save_grant: Callable[[Grant], None | Awaitable[None]] | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> CalendarClient:
         base = validated_url(base_url, origin_only=True)
         require(matches(token, CREDENTIAL), "INVALID_ARGUMENT")
@@ -423,9 +483,9 @@ class CalendarClient:
         try:
             async with asyncio.timeout(15 * 60):
                 connection, path, session_credential = await _await_consent(
-                    base, "/v1/connect-sessions", lambda: token, requested, open_browser)
+                    base, "/v1/connect-sessions", lambda: token, requested, open_browser, transport)
                 grant = object_value(await _request(
-                    base, f"{path}/consumer", lambda: session_credential, method="POST",
+                    base, f"{path}/consumer", lambda: session_credential, method="POST", transport=transport,
                 ))
                 require(grant.get("connectionId") == connection and matches(grant.get("consumerId"), UUID)
                         and matches(grant.get("credential"), CREDENTIAL))
@@ -433,12 +493,12 @@ class CalendarClient:
                 if save_grant is not None:
                     await _result(save_grant(Grant(connection, grant["consumerId"], credential)))
                 return cls(base_url=base, connection_id=connection, consumer_id=grant["consumerId"],
-                           get_credential=lambda: credential)
+                           get_credential=lambda: credential, transport=transport)
         except TimeoutError:
             raise CalendarError("CONSENT_EXPIRED") from None
 
     async def get_features(self) -> list[CalendarFeature]:
-        status = object_value(await _request(self._base, self._path, self._credential))
+        status = object_value(await self._call(self._path))
         capabilities = status.get("capabilities")
         require(status.get("connectionId") == self.connection_id and isinstance(capabilities, list)
                 and all(isinstance(value, str) for value in capabilities))
@@ -451,7 +511,8 @@ class CalendarClient:
         try:
             async with asyncio.timeout(15 * 60):
                 connection, _, _ = await _await_consent(
-                    self._base, f"{self._path}/authorize-features", self._credential, requested, open_browser)
+                    self._base, f"{self._path}/authorize-features", self._credential, requested, open_browser,
+                    self._transport)
                 require(connection == self.connection_id)
                 return await self.get_features()
         except TimeoutError:
@@ -486,7 +547,7 @@ class CalendarClient:
         if limit is not None:
             query["limit"] = str(limit)
         path = f"{self._path}/calendars/{quote(calendar_id, safe='')}/events?{urlencode(query)}"
-        result = object_value(await _request(self._base, path, self._credential))
+        result = object_value(await self._call(path))
         events = result.get("events")
         next_cursor = result.get("nextPageCursor")
         require(isinstance(events, list) and len(events) <= 100
@@ -559,8 +620,8 @@ class CalendarClient:
             if len(self._processed_order) > 1024:
                 self._processed.remove(self._processed_order.popleft())
         if not run.abandoned:
-            result = await _request(
-                self._base, self._reader + "/ack", self._credential, method="POST", body={"cursor": event.cursor},
+            result = await self._call(
+                self._reader + "/ack", method="POST", body={"cursor": event.cursor},
             )
             require(result is None)
 
@@ -571,7 +632,7 @@ class CalendarClient:
             while not run.stopping:
                 try:
                     opened = False
-                    async with aclosing(_stream(self._base, self._reader + "/stream", self._credential)) as frames:
+                    async with aclosing(_stream(self._base, self._reader + "/stream", self._credential, self._transport)) as frames:
                         while not run.stopping:
                             # Wrap anext in a coroutine because create_task requires one.
                             frame = await self._intake(run, _next_frame(frames))

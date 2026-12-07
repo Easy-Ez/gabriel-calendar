@@ -10,7 +10,8 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from gabriel_calendar import CalendarClient, CalendarError, Notification, decode_notification
+from gabriel_calendar import CalendarClient, CalendarError, Notification, Person, decode_notification
+from gabriel_calendar.testing import FakeCalendarService, FakeError
 
 FIXTURE = json.loads((Path(__file__).resolve().parents[3] / "spec/fixtures/mvp.json").read_text())
 
@@ -127,6 +128,8 @@ class Conformance(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(invitation.event.start.date_time, "2030-01-01T12:00:00+08:00")
         self.assertEqual(invitation.event.original_start_time.date, "2030-01-01")
         self.assertEqual(invitation.changed_fields, ("status", "my_response"))
+        self.assertEqual((invitation.origin, invitation.event.attendee_count, invitation.event.organizer.email),
+                         ("other", 3, "organizer@example.invalid"))
         for raw in FIXTURE["invalidNotifications"]:
             with self.assertRaisesRegex(CalendarError, "INVALID_RESPONSE"):
                 decode_notification(raw)
@@ -266,3 +269,117 @@ class Conformance(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(booked.ref.event_id, "syntheticroom")
             latest = await client.events.get(booked.ref)
             self.assertEqual(latest.version, '"replied"')
+
+
+def _client(base, grant):
+    return CalendarClient(base_url=base, connection_id=FIXTURE["connectionId"], consumer_id=FIXTURE["consumerId"],
+                          get_credential=lambda: grant)
+
+
+async def _until(predicate):
+    async with asyncio.timeout(2):
+        while not predicate():
+            await asyncio.sleep(0.005)
+
+
+class EventQueries(unittest.IsolatedAsyncioTestCase):
+    async def test_list_pages_and_details(self):
+        query = FIXTURE["eventQuery"]
+        options = dict(time_min=query["timeMin"], time_max=query["timeMax"], q=query["q"], limit=query["limit"])
+        detailed, declined = FIXTURE["eventDetails"]
+        with harness(self, FIXTURE["eventSteps"]) as (base, _, grant):
+            client = _client(base, grant)
+            with self.assertRaisesRegex(CalendarError, "INVALID_ARGUMENT"):
+                await client.events.list(time_min=query["timeMin"], time_max=query["timeMax"], limit=0)
+            first = await client.events.list(**options)
+            self.assertEqual(first.next_page_cursor, "synthetic-page-2")
+            [event] = first.events
+            self.assertEqual((event.ref.event_id, event.my_response, event.attendee_count, event.event_type),
+                             ("syntheticdetailed", "accepted", 2, "default"))
+            self.assertEqual(event.organizer, Person("organizer@example.invalid", "Synthetic Organizer"))
+            self.assertEqual([(item.email, item.is_self, item.resource, item.organizer) for item in event.attendees], [
+                ("organizer@example.invalid", False, False, True), (detailed["ref"]["calendarId"], True, False, False),
+                ("c_synthetic01@resource.calendar.google.com", False, True, False)])
+            self.assertEqual((event.description, event.html_link, event.hangout_link),
+                             (detailed["description"], detailed["htmlLink"], detailed["hangoutLink"]))
+            self.assertEqual([(point.type, point.uri) for point in event.conference.entry_points],
+                             [("video", "https://meet.example.invalid/synthetic"), ("phone", "tel:+1-555-0100")])
+            self.assertEqual(event.attachments[0].mime_type, "application/pdf")
+            second = await client.events.list(**options, page_cursor=first.next_page_cursor)
+            self.assertEqual(second.next_page_cursor, None)
+            self.assertEqual((second.events[0].my_response, second.events[0].attendees_omitted),
+                             (declined["myResponse"], True))
+            with self.assertRaisesRegex(CalendarError, "INVALID_ARGUMENT"):
+                await client.events.list(**options, page_cursor=first.next_page_cursor)
+            self.assertEqual(await client.events.get(event.ref), event)
+
+
+class Fake(unittest.IsolatedAsyncioTestCase):
+    async def test_queries_pushes_acknowledgements_and_errors(self):
+        detailed, declined = FIXTURE["eventDetails"]
+        invitation = FIXTURE["notifications"]["invitation"]
+        fake = FakeCalendarService(calendar_id=detailed["ref"]["calendarId"], features=["rooms"], rooms=FIXTURE["rooms"],
+                                   events=[detailed, declined, invitation["event"]])
+        client = CalendarClient(**fake.client_options())
+        query = FIXTURE["eventQuery"]
+        page = await client.events.list(time_min=query["timeMin"], time_max=query["timeMax"], q=query["q"], limit=1)
+        self.assertEqual([event.ref.event_id for event in page.events], ["syntheticdetailed"])
+        rest = await client.events.list(time_min=query["timeMin"], time_max=query["timeMax"], page_cursor=page.next_page_cursor)
+        self.assertEqual([event.my_response for event in rest.events], ["declined"])
+        self.assertEqual(await client.events.get(page.events[0].ref), page.events[0])
+        self.assertEqual([room.email for room in await client.rooms.list()], [room["email"] for room in FIXTURE["rooms"]])
+        free_busy = FIXTURE["freeBusyQuery"]
+        with self.assertRaisesRegex(CalendarError, "INSUFFICIENT_SCOPE") as failure:
+            await client.freebusy.query(time_min=free_busy["timeMin"], time_max=free_busy["timeMax"],
+                                        calendars=free_busy["calendars"])
+        self.assertEqual(failure.exception.missing_scopes, ("https://www.googleapis.com/auth/calendar.freebusy",))
+        fake.fail_next("events.get", FakeError("PROVIDER_UNAVAILABLE", retry_after=2))
+        with self.assertRaisesRegex(CalendarError, "PROVIDER_UNAVAILABLE") as failure:
+            await client.events.get(page.events[0].ref)
+        self.assertEqual((failure.exception.status, failure.exception.retry_after), (503, 2))
+
+        received = []
+        failed = []
+
+        async def on_invitation(event):
+            if not failed:
+                failed.append(event)
+                raise RuntimeError("Synthetic handler failure")
+            received.append(event)
+
+        client.on("invitation.received", on_invitation)
+        client.on("event.rsvp_changed", received.append)
+        async with client:
+            pushed = fake.notify("invitation.received", invitation["event"], changed_fields=invitation["changedFields"])
+            await _until(lambda: pushed["notificationId"] in fake.acknowledged)
+            self.assertEqual([(event.type, event.origin) for event in received], [("invitation.received", "other")])
+            self.assertEqual(received[0].event.organizer.display_name, "Synthetic Organizer")
+            fake.fail_next("ack", FakeError("PROVIDER_UNAVAILABLE"))
+            [pending] = (await client.events.list_invitations()).events
+            answered = await client.events.rsvp(pending.ref, "declined", if_match=pending.version)
+            await _until(lambda: not fake.pending())
+            self.assertEqual([(event.type, event.origin, event.event.version) for event in received[1:]],
+                             [("event.rsvp_changed", "this_consumer", answered.version)])
+            with self.assertRaisesRegex(CalendarError, "VERSION_CONFLICT"):
+                await client.events.rsvp(pending.ref, "accepted", if_match=pending.version)
+        gaps = []
+        client.on("connection.gap", gaps.append)
+        fake.fail_next("stream", FakeError("CURSOR_EXPIRED"))
+        with self.assertRaisesRegex(CalendarError, "CURSOR_EXPIRED"):
+            await client.start()
+        self.assertEqual(gaps[0].reason, "cursor_expired")
+
+    async def test_pairing_and_feature_consent(self):
+        fake = FakeCalendarService(consent_grants=["freebusy"])
+        client = await CalendarClient.connect(
+            base_url=fake.base_url, token=fake.enrollment_token, transport=fake.transport,
+            open_browser=lambda url: self.assertEqual(url, "https://consent.example.invalid/authorize"))
+        self.assertEqual(client.consumer_id, fake.consumer_id)
+        self.assertEqual(await client.authorize_features(["rooms", "freebusy"], open_browser=lambda _: None), ["freebusy"])
+        raw = FIXTURE["roomCreateInput"]
+        options = dict(title=raw["title"], start=raw["start"], end=raw["end"], rooms=raw["rooms"],
+                       idempotency_key=FIXTURE["roomCreateKey"])
+        created = await client.events.create("primary", **options)
+        self.assertEqual(await client.events.create("primary", **options), created)
+        self.assertEqual([(notice["type"], notice["origin"]) for notice in fake.pending()],
+                         [("event.created", "this_consumer")])

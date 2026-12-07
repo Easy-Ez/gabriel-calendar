@@ -2,26 +2,31 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  CalendarError, calendarPattern, credentialPattern, decodeBuilding, decodeEvent, decodeFreeBusy, decodeNotification,
+  CalendarError, calendarPattern, credentialPattern, decodeBuilding, decodeEvent, decodeEventDetails, decodeFreeBusy,
+  decodeNotification,
   decodeRoom, eventPattern, matches, object, requireValid, scopePattern, uuid, validatedUrl, validateManagement, validateRsvp,
 } from "./wire.js";
 import type {
-  Building, CalendarEvent, CalendarNotification, CalendarType, EventRef, FreeBusyQuery, FreeBusyResult, Notification,
-  ProviderGap, Room, Rsvp,
+  Building, CalendarEvent, CalendarNotification, CalendarType, EventDetails, EventRef, FreeBusyQuery, FreeBusyResult,
+  Notification, ProviderGap, Room, Rsvp,
 } from "./wire.js";
 
 export { CalendarError, decodeNotification } from "./wire.js";
 export type {
-  Building, BusyPeriod, CalendarBusy, CalendarEvent, CalendarNotification, EventRef, EventTime, FreeBusyError,
-  FreeBusyQuery, FreeBusyResult, Notification, ProviderGap, Room, Rsvp,
+  Attachment, Attendee, Building, BusyPeriod, CalendarBusy, CalendarEvent, CalendarNotification, ConferenceEntryPoint,
+  EventDetails, EventRef, EventTime, FreeBusyError, FreeBusyQuery, FreeBusyResult, Notification, Person, ProviderGap,
+  ResponseStatus, Room, Rsvp,
 } from "./wire.js";
 
 type Credential = () => string | Promise<string>;
+type Fetch = typeof globalThis.fetch;
 export interface ClientOptions {
   baseUrl: string;
   connectionId: string;
   consumerId: string;
   getCredential: Credential;
+  /** Replaces the global `fetch`, for example with `FakeCalendarService.fetch` in tests. */
+  fetch?: Fetch;
 }
 export interface Grant { connectionId: string; consumerId: string; credential: string }
 export type CalendarFeature = "freebusy" | "rooms";
@@ -32,11 +37,23 @@ export interface ConsentOptions {
 export interface ConnectOptions extends ConsentOptions {
   baseUrl: string;
   token: string;
+  fetch?: Fetch;
   features?: readonly CalendarFeature[];
   saveGrant?: (grant: Grant) => void | Promise<void>;
 }
 export interface InvitationQuery { calendarId?: string; pageCursor?: string; limit?: number }
 export interface InvitationPage { events: CalendarEvent[]; nextPageCursor?: string }
+export interface EventQuery {
+  calendarId?: string;
+  /** RFC 3339 date-times with an explicit offset. Events that overlap the range are returned. */
+  timeMin: string;
+  timeMax: string;
+  /** Google's free-text search over the event's fields. */
+  q?: string;
+  pageCursor?: string;
+  limit?: number;
+}
+export interface EventPage { events: EventDetails[]; nextPageCursor?: string }
 export interface CreateEventInput {
   title: string; start: string; end: string; showAs?: "busy" | "free"; guests?: string[];
   /** Room resource emails from `rooms.list()`, added as resource attendees. */
@@ -86,7 +103,7 @@ async function checkedResponse(response: Response) {
 }
 
 async function request(base: string, path: string, getCredential: Credential, options: {
-  method?: string; body?: object; signal?: AbortSignal; ifMatch?: string; idempotencyKey?: string;
+  method?: string; body?: object; signal?: AbortSignal; ifMatch?: string; idempotencyKey?: string; fetch?: Fetch;
 } = {}) {
   const headers: Record<string, string> = { Authorization: await authorization(getCredential) };
   const timeout = AbortSignal.timeout(35_000);
@@ -96,7 +113,7 @@ async function request(base: string, path: string, getCredential: Credential, op
   if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
   let response: Response;
   try {
-    response = await fetch(base + path, {
+    response = await (options.fetch ?? fetch)(base + path, {
       method: options.method, headers, body: options.body && JSON.stringify(options.body), signal, redirect: "manual",
     });
   } catch {
@@ -107,14 +124,14 @@ async function request(base: string, path: string, getCredential: Credential, op
   return object(await response.json().catch(() => undefined));
 }
 
-async function* stream(base: string, path: string, getCredential: Credential, signal: AbortSignal) {
+async function* stream(base: string, path: string, getCredential: Credential, signal: AbortSignal, send: Fetch = fetch) {
   const headers = { Authorization: await authorization(getCredential), Accept: "text/event-stream" };
   const connection = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const arm = () => { timer = setTimeout(() => connection.abort(), 35_000); };
   try {
     arm();
-    const response = await checkedResponse(await fetch(base + path, {
+    const response = await checkedResponse(await send(base + path, {
       headers, signal: AbortSignal.any([signal, connection.signal]), redirect: "manual",
     }));
     clearTimeout(timer);
@@ -223,8 +240,8 @@ function consentSignal(signal?: AbortSignal) {
 }
 
 async function awaitConsent(base: string, endpoint: string, getCredential: Credential, features: CalendarFeature[],
-  openBrowser: ConsentOptions["openBrowser"], signal: AbortSignal) {
-  const session = object(await request(base, endpoint, getCredential, { method: "POST", body: { features }, signal }));
+  openBrowser: ConsentOptions["openBrowser"], signal: AbortSignal, send?: Fetch) {
+  const session = object(await request(base, endpoint, getCredential, { method: "POST", body: { features }, signal, fetch: send }));
   if (!Array.isArray(session.requestedFeatures)) throw new CalendarError("SELECTIVE_OAUTH_UNSUPPORTED");
   const accepted = session.requestedFeatures;
   requireValid(accepted.length === features.length && features.every((feature, index) => accepted[index] === feature) &&
@@ -234,7 +251,7 @@ async function awaitConsent(base: string, endpoint: string, getCredential: Crede
   const path = `/v1/connect-sessions/${session.sessionId}`;
   await (openBrowser ?? openDefault)(validatedUrl(session.authorizationUrl).href);
   while (!signal.aborted) {
-    const result = object(await request(base, path, () => credential, { signal }));
+    const result = object(await request(base, path, () => credential, { signal, fetch: send }));
     if (result.status === "failed") throw new CalendarError("CONSENT_FAILED");
     if (result.status === "connected") {
       requireValid(matches(result.connectionId, uuid));
@@ -251,6 +268,7 @@ export class CalendarClient {
   readonly consumerId: string;
   private readonly base: string;
   private readonly credential: Credential;
+  private readonly send?: Fetch;
   private readonly path: string;
   private readonly reader: string;
   private readonly handlers = new Map<keyof CalendarEvents, Set<Handler<AnyEvent>>>();
@@ -264,6 +282,7 @@ export class CalendarClient {
     update: (ref: EventRef, patch: UpdateEventPatch, options: ManageEventOptions) => this.updateEvent(ref, patch, options),
     cancel: (ref: EventRef, options: ManageEventOptions) => this.manageEvent(ref, options),
     get: (ref: EventRef) => this.getEvent(ref),
+    list: (query: EventQuery) => this.listEvents(query),
     listInvitations: (query?: InvitationQuery) => this.listInvitations(query),
     rsvp: (ref: EventRef, status: Rsvp, options?: { ifMatch?: string }) => this.rsvp(ref, status, options?.ifMatch),
   };
@@ -271,12 +290,12 @@ export class CalendarClient {
   /** The Google Workspace room directory. Requires the `rooms.read` capability. */
   readonly rooms = {
     list: async (): Promise<Room[]> => {
-      const result = object(await request(this.base, `${this.path}/rooms`, this.credential));
+      const result = object(await this.call(`${this.path}/rooms`));
       requireValid(Array.isArray(result.rooms));
       return result.rooms.map(decodeRoom);
     },
     listBuildings: async (): Promise<Building[]> => {
-      const result = object(await request(this.base, `${this.path}/buildings`, this.credential));
+      const result = object(await this.call(`${this.path}/buildings`));
       requireValid(Array.isArray(result.buildings));
       return result.buildings.map(decodeBuilding);
     },
@@ -289,7 +308,7 @@ export class CalendarClient {
         Array.isArray(query.calendars) && query.calendars.length >= 1 && query.calendars.length <= 50 &&
         query.calendars.every(id => matches(id, calendarPattern)), "INVALID_ARGUMENT");
       const { timeMin, timeMax, calendars } = query;
-      return decodeFreeBusy(await request(this.base, `${this.path}/freebusy`, this.credential, {
+      return decodeFreeBusy(await this.call(`${this.path}/freebusy`, {
         method: "POST", body: { timeMin, timeMax, calendars },
       }));
     },
@@ -302,8 +321,14 @@ export class CalendarClient {
     this.connectionId = options.connectionId;
     this.consumerId = options.consumerId;
     this.credential = options.getCredential;
+    requireValid(options.fetch === undefined || typeof options.fetch === "function", "INVALID_ARGUMENT");
+    this.send = options.fetch;
     this.path = `/v1/connections/${this.connectionId}`;
     this.reader = `${this.path}/consumers/${this.consumerId}`;
+  }
+
+  private call(path: string, options: Parameters<typeof request>[3] = {}) {
+    return request(this.base, path, this.credential, { ...options, fetch: this.send });
   }
 
   static async connect(options: ConnectOptions): Promise<CalendarClient> {
@@ -311,17 +336,18 @@ export class CalendarClient {
     requireValid(matches(options.token, credentialPattern), "INVALID_ARGUMENT");
     const signal = consentSignal(options.signal);
     const { connectionId, path, credential } = await awaitConsent(base, "/v1/connect-sessions", () => options.token,
-      validateFeatures(options.features === undefined ? [] : options.features), options.openBrowser, signal);
-    const grant = object(await request(base, `${path}/consumer`, () => credential, { method: "POST", signal }));
+      validateFeatures(options.features === undefined ? [] : options.features), options.openBrowser, signal, options.fetch);
+    const grant = object(await request(base, `${path}/consumer`, () => credential,
+      { method: "POST", signal, fetch: options.fetch }));
     requireValid(grant.connectionId === connectionId && matches(grant.consumerId, uuid) && matches(grant.credential, credentialPattern));
     const consumerCredential = grant.credential;
     await options.saveGrant?.({ connectionId, consumerId: grant.consumerId, credential: consumerCredential });
     return new CalendarClient({ baseUrl: base, connectionId, consumerId: grant.consumerId,
-      getCredential: () => consumerCredential });
+      getCredential: () => consumerCredential, fetch: options.fetch });
   }
 
   async getFeatures(): Promise<CalendarFeature[]> {
-    const status = object(await request(this.base, this.path, this.credential));
+    const status = object(await this.call(this.path));
     const capabilities = status.capabilities;
     requireValid(status.connectionId === this.connectionId && Array.isArray(capabilities) &&
       capabilities.every(value => typeof value === "string"));
@@ -332,7 +358,7 @@ export class CalendarClient {
     const requested = validateFeatures(features);
     requireValid(requested.length > 0, "INVALID_ARGUMENT");
     const { connectionId } = await awaitConsent(this.base, `${this.path}/authorize-features`, this.credential,
-      requested, options.openBrowser, consentSignal(options.signal));
+      requested, options.openBrowser, consentSignal(options.signal), this.send);
     requireValid(connectionId === this.connectionId);
     return this.getFeatures();
   }
@@ -351,16 +377,34 @@ export class CalendarClient {
     const query = new URLSearchParams({ rsvp: "needsAction" });
     if (pageCursor !== undefined) query.set("pageCursor", pageCursor);
     if (limit !== undefined) query.set("limit", String(limit));
-    const result = object(await request(this.base, `${this.path}/calendars/${encodeURIComponent(calendarId)}/events?${query}`, this.credential));
+    const result = object(await this.call(`${this.path}/calendars/${encodeURIComponent(calendarId)}/events?${query}`));
     requireValid(Array.isArray(result.events) && result.events.length <= 100 &&
       (result.nextPageCursor === undefined || matches(result.nextPageCursor, eventPattern)));
     return { events: result.events.map(decodeEvent), nextPageCursor: result.nextPageCursor };
   }
 
-  private async getEvent(ref: EventRef) {
+  private async listEvents(query: EventQuery): Promise<EventPage> {
+    const { calendarId = "primary", timeMin, timeMax, q, pageCursor, limit } = query ?? {};
+    requireValid(matches(calendarId, calendarPattern) && typeof timeMin === "string" && typeof timeMax === "string" &&
+      (q === undefined || typeof q === "string") &&
+      (pageCursor === undefined || (matches(pageCursor, /^[\x21-\x7e]{1,4096}$/))) &&
+      (limit === undefined || (Number.isInteger(limit) && limit >= 1 && limit <= 100)), "INVALID_ARGUMENT");
+    const params = new URLSearchParams({ timeMin, timeMax });
+    if (q !== undefined) params.set("q", q);
+    if (pageCursor !== undefined) params.set("pageCursor", pageCursor);
+    if (limit !== undefined) params.set("limit", String(limit));
+    const result = object(await this.call(`${this.path}/calendars/${encodeURIComponent(calendarId)}/events?${params}`));
+    requireValid(Array.isArray(result.events) && result.events.length <= 100 &&
+      (result.nextPageCursor === undefined || matches(result.nextPageCursor, /^[\x21-\x7e]{1,4096}$/)));
+    const events = result.events.map(decodeEventDetails);
+    requireValid(events.every(event => calendarId === "primary" || event.ref.calendarId === calendarId));
+    return { events, ...(result.nextPageCursor === undefined ? {} : { nextPageCursor: result.nextPageCursor as string }) };
+  }
+
+  private async getEvent(ref: EventRef): Promise<EventDetails> {
     requireValid(ref && matches(ref.calendarId, calendarPattern) && matches(ref.eventId, eventPattern), "INVALID_ARGUMENT");
     const path = `${this.path}/calendars/${encodeURIComponent(ref.calendarId)}/events/${encodeURIComponent(ref.eventId)}`;
-    const event = decodeEvent(await request(this.base, path, this.credential));
+    const event = decodeEventDetails(await this.call(path));
     requireValid((ref.calendarId === "primary" || event.ref.calendarId === ref.calendarId) && event.ref.eventId === ref.eventId);
     return event;
   }
@@ -368,7 +412,7 @@ export class CalendarClient {
   private async rsvp(ref: EventRef, status: Rsvp, ifMatch?: string) {
     validateRsvp(ref, status, ifMatch);
     const path = `${this.path}/calendars/${encodeURIComponent(ref.calendarId)}/events/${encodeURIComponent(ref.eventId)}/rsvp`;
-    const event = decodeEvent(await request(this.base, path, this.credential, { method: "PUT", body: { status }, ifMatch }));
+    const event = decodeEvent(await this.call(path, { method: "PUT", body: { status }, ifMatch }));
     requireValid(event.ref.calendarId === ref.calendarId && event.ref.eventId === ref.eventId);
     return event;
   }
@@ -384,7 +428,7 @@ export class CalendarClient {
       (options.notifyGuests === undefined || typeof options.notifyGuests === "boolean") &&
       (!input.guests?.length || options.notifyGuests !== undefined), "INVALID_ARGUMENT");
     const path = `${this.path}/calendars/${encodeURIComponent(calendarId)}/events`;
-    const event = decodeEvent(await request(this.base, path, this.credential, {
+    const event = decodeEvent(await this.call(path, {
       method: "POST", body: { ...input, notifyGuests: options.notifyGuests }, idempotencyKey: options.idempotencyKey,
     }));
     requireValid(calendarId === "primary" || event.ref.calendarId === calendarId);
@@ -405,7 +449,7 @@ export class CalendarClient {
     const notifyGuests = options?.notifyGuests;
     requireValid(notifyGuests === undefined || typeof notifyGuests === "boolean", "INVALID_ARGUMENT");
     const path = `${this.path}/calendars/${encodeURIComponent(ref.calendarId)}/events/${encodeURIComponent(ref.eventId)}`;
-    const event = decodeEvent(await request(this.base, patch ? path : path + "/cancel", this.credential, {
+    const event = decodeEvent(await this.call(patch ? path : path + "/cancel", {
       method: patch ? "PATCH" : "POST", body: { ...patch, notifyGuests }, ifMatch,
     }));
     requireValid(event.ref.calendarId === ref.calendarId && event.ref.eventId === ref.eventId &&
@@ -470,7 +514,7 @@ export class CalendarClient {
       if (this.processed.size > 1024) this.processed.delete(this.processed.values().next().value!);
     }
     if (run.abandoned) return;
-    const result = await request(this.base, this.reader + "/ack", this.credential, {
+    const result = await this.call(this.reader + "/ack", {
       method: "POST", body: { cursor: notification.cursor }, signal: run.ack.signal,
     });
     requireValid(result === undefined);
@@ -484,7 +528,7 @@ export class CalendarClient {
       while (!signal.aborted) {
         try {
           let opened = false;
-          for await (const frame of stream(this.base, this.reader + "/stream", this.credential, signal)) {
+          for await (const frame of stream(this.base, this.reader + "/stream", this.credential, signal, this.send)) {
             if (signal.aborted) break;
             if (frame.type === "heartbeat") {
               if (opened) attempt = 0;

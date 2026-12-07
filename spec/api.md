@@ -19,9 +19,10 @@ Use HTTPS and `Authorization: Bearer <credential>` on SDK routes. The team token
 | `GET /v1/connections/{connectionId}/consumers/{consumerId}/stream` | Matching consumer grant | `200 text/event-stream`. The stream starts with `ready` and delivers ordered `notification` events |
 | `GET /v1/connections/{connectionId}/consumers/{consumerId}/notifications?wait=25` | Matching consumer grant | Legacy HTTP long poll. `200` with `{ "notifications": [] }` or up to 25 ordered notifications. `wait` accepts 0–25 seconds and defaults to 0 |
 | `POST /v1/connections/{connectionId}/consumers/{consumerId}/ack` | Matching consumer grant | `204` after advancing the contiguous processed prefix. The JSON body contains the last processed `cursor` |
-| `GET /v1/connections/{connectionId}/calendars/{calendarId}/events?rsvp=needsAction` | Bound consumer grant | `200` with `events` and optional `nextPageCursor`. Accepts `primary` or the canonical calendar ID. Use `pageCursor` and `limit` (1–100, default 50) to paginate |
+| `GET /v1/connections/{connectionId}/calendars/{calendarId}/events?timeMin=…&timeMax=…` | Bound consumer grant | `200` with the full `events` Google reports in the range and optional `nextPageCursor`. Accepts `primary` or the canonical calendar ID. Optional `q` searches the events. Use `pageCursor` and `limit` (1–100, default 50) to paginate |
+| `GET /v1/connections/{connectionId}/calendars/{calendarId}/events?rsvp=needsAction` | Bound consumer grant | `200` with pending invitation snapshots and optional `nextPageCursor`. Accepts `primary` or the canonical calendar ID. Use `pageCursor` and `limit` (1–100, default 50) to paginate |
 | `POST /v1/connections/{connectionId}/calendars/{calendarId}/events` | Bound consumer grant | `201` with the Google-confirmed event. Accepts `primary` or the canonical ID of the connected primary calendar |
-| `GET /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}` | Bound consumer grant | `200` with the event snapshot Google currently reports, including its current `version`. Accepts `primary` or the canonical ID of the connected primary calendar |
+| `GET /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}` | Bound consumer grant | `200` with the full event Google currently reports, including its current `version`. Accepts `primary` or the canonical ID of the connected primary calendar |
 | `PATCH /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}` | Bound consumer grant | `200` with the updated Google event snapshot and its new version |
 | `POST /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}/cancel` | Bound consumer grant | `200` with the event reference and `status: "cancelled"` after Google confirms deletion |
 | `PUT /v1/connections/{connectionId}/calendars/{calendarId}/events/{eventId}/rsvp` | Bound consumer grant | `200` with Google's confirmed event snapshot. The JSON body contains only `status`, one of `accepted`, `tentative` or `declined`. Send the canonical calendar ID and optionally pass the event's `version` as `If-Match` |
@@ -76,6 +77,26 @@ Update accepts a new `title`, a pair of `start` and `end`, or both. These fields
 
 For operations involving guests, `notifyGuests: true` requests Google's `sendUpdates=all`; `false` requests `sendUpdates=none`. The latter can affect propagation to guest calendars. Google controls email delivery and whether an invitation appears in a guest's calendar. [Google event insertion](https://developers.google.com/workspace/calendar/api/v3/reference/events/insert) · [Guest calendar settings](https://developers.google.com/workspace/calendar/api/concepts/inviting-attendees-to-events)
 
+### Reading events
+
+Listing and reading events go to Google on each request and return the full event. Both need only the base connection permissions, because the linked user owns the primary calendar. A list sends `timeMin` and `timeMax` with the same date-time rules as event creation, where `timeMax` follows `timeMin`. It returns the event instances that overlap the range in start order, with recurring meetings expanded into instances. Declined events are included and carry `myResponse: "declined"`. The optional `q` is Google's free-text search, a nonblank string of up to 1,024 characters. `nextPageCursor` belongs to the query that returned it; with another query the service returns `INVALID_ARGUMENT`. A page can hold fewer than `limit` events even when more follow. [Google events.list](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)
+
+A full event contains the snapshot fields and these fields from Google's event resource. Text is passed through as Google reports it, and consumers render it as text.
+
+| Field | Content |
+| --- | --- |
+| `creator` | `email`, `displayName` and `self: true` for the linked account, when Google reports them |
+| `attendees` | Each guest, room or other resource Google lists: `email`, `responseStatus` (`needsAction`, `accepted`, `tentative` or `declined`), and when set `displayName`, `optional`, `self`, `resource` and `organizer`. The flags appear only as `true` |
+| `attendeesOmitted` | `true` when Google left out other guests, for example because the organizer hides the guest list |
+| `description` | The description, up to 65,536 characters |
+| `htmlLink`, `hangoutLink` | Google Calendar's HTTPS link to the event and the Google Meet link |
+| `conference` | Google's conference data: `name` of the conference solution and `entryPoints`, each with `type` (such as `video`, `phone`, `sip` or `more`), `uri` and optional `label` |
+| `attachments` | Each attached file's HTTPS `fileUrl`, with `title` and `mimeType` when set |
+| `eventType` | Google's event type, such as `default`, `focusTime`, `outOfOffice`, `workingLocation`, `fromGmail` or `birthday` |
+| `transparency` | `opaque` when the event blocks time, or `transparent` |
+
+A cancelled event read by ID carries only the snapshot fields. Invalid link, file and entry point values are left out.
+
 ### Rooms and free/busy
 
 Both operations need a Google permission beyond the base connection. Select features when connecting or request them later on the active connection. The consent screen lets the user grant each permission separately, and the connection records what was granted. Without the permission, the operation returns `INSUFFICIENT_SCOPE` and lists the missing Google scope in `error.missingScopes`. The connection status reports the features available to all its consumers.
@@ -110,9 +131,9 @@ Only one reader can use a consumer at a time, including the legacy poll endpoint
 
 ## Events and errors
 
-An `EventRef` contains the canonical `calendarId` and `eventId`. An event contains `ref` and `status`. It can also include `version` (opaque ETag), `title`, `start`, `end`, `location`, `myResponse`, `recurringEventId` and `originalStartTime`. Timed events use RFC 3339 date-times. All-day events use dates with an exclusive end. `needsAction` is a readable response. RSVP on a recurring meeting requires a concrete instance.
+An `EventRef` contains the canonical `calendarId` and `eventId`. An event snapshot contains `ref` and `status`. It can also include `version` (opaque ETag), `title`, `start`, `end`, `location`, `myResponse`, `recurringEventId`, `originalStartTime`, `organizer` and `attendeeCount`. Timed events use RFC 3339 date-times. All-day events use dates with an exclusive end. `needsAction` is a readable response. `organizer` contains `email`, `displayName` and `self: true` for the linked account, when Google reports them. `attendeeCount` counts the guests Google lists on the linked calendar's copy, excluding rooms and other resources. A live snapshot always has it, and it is `0` for an event without guests. RSVP on a recurring meeting requires a concrete instance. Reading or listing events returns the [full event](#reading-events).
 
-The [notification schema](schema/notification.schema.json) defines the envelope. Calendar notifications have a reference and event snapshot. A cancellation snapshot can be a tombstone. A provider synchronization gap has a reason and no event reference. Use the stable `notificationId` to deduplicate side effects and the consumer-scoped `cursor` to acknowledge delivery.
+The [notification schema](schema/notification.schema.json) defines the envelope. Calendar notifications have a reference, event snapshot and `origin`. A cancellation snapshot can be a tombstone. `origin` is `this_consumer` when Google reports exactly the revision that a confirmed write of the receiving consumer produced, and `other` for any other change, including the same consumer's write combined with a later change before the next sync. A provider synchronization gap has a reason and no event reference or origin. Use the stable `notificationId` to deduplicate side effects and the consumer-scoped `cursor` to acknowledge delivery.
 
 Errors use `{ "error": { "code": "...", "message": "..." }, "requestId": "..." }`. `INSUFFICIENT_SCOPE` adds `error.missingScopes`. A retry hint is expressed as seconds in `Retry-After` when available.
 
@@ -143,7 +164,8 @@ Errors use `{ "error": { "code": "...", "message": "..." }, "requestId": "..." }
 | Create an event | `await client.events.create("primary", { title, start, end, showAs }, { idempotencyKey })` | `await client.events.create("primary", title=title, start=start, end=end, show_as=show_as, idempotency_key=key)` |
 | Update an event | `await client.events.update(ref, { start, end }, { ifMatch })` | `await client.events.update(ref, start=start, end=end, if_match=version)` |
 | Cancel an event | `await client.events.cancel(ref, { ifMatch })` | `await client.events.cancel(ref, if_match=version)` |
-| Read an event | `await client.events.get(ref)` | `await client.events.get(ref)` |
+| Read an event | `await client.events.get(ref)` returns `EventDetails` | `await client.events.get(ref)` returns `EventDetails` |
+| List events in a time range | `await client.events.list({ timeMin, timeMax, q, pageCursor, limit })` | `await client.events.list(time_min=..., time_max=..., q=..., page_cursor=..., limit=...)` |
 | Set RSVP | `await client.events.rsvp(ref, status, { ifMatch })` | `await client.events.rsvp(ref, status, if_match=...)` |
 | List rooms | `await client.rooms.list()` returns `Room[]` | `await client.rooms.list()` returns `list[Room]` |
 | List buildings | `await client.rooms.listBuildings()` returns `Building[]` | `await client.rooms.list_buildings()` returns `list[Building]` |
@@ -157,9 +179,25 @@ SDK v0.5 defaults `features` to an empty list. A new authorization requires a se
 
 For guest events, pass `guests` as part of the create input. Set `notifyGuests` in Node.js or `notify_guests` in Python to `true` or `false` for every create, update or cancel involving guests. To book a room, pass its email in `rooms`.
 
-Python returns frozen dataclasses with snake_case fields: `Room`, `Building`, and `FreeBusyResult` whose `calendars` maps each calendar ID to `CalendarBusy` with `busy` (`BusyPeriod` items) and `errors` (`FreeBusyError` items, empty when Google reports none).
+Python returns frozen dataclasses with snake_case fields: `Room`, `Building`, and `FreeBusyResult` whose `calendars` maps each calendar ID to `CalendarBusy` with `busy` (`BusyPeriod` items) and `errors` (`FreeBusyError` items, empty when Google reports none). `EventDetails` extends `CalendarEvent` and holds `Person`, `Attendee`, `Conference` with `ConferenceEntryPoint` items, and `Attachment` values. The `self` flag is `is_self`, and the other attendee flags and `attendees_omitted` are `False` when Google does not set them.
 
-Calendar selection, calendar management, general event queries and editing the guest list of an existing event remain in the later design scope.
+### Test doubles
+
+Both SDKs ship an in-memory fake service for tests that run without network access. It keeps one connection and consumer, serves every SDK operation from scripted events, rooms and free/busy results, and streams scripted notifications over the same SSE protocol. Each write queues a notification with origin `this_consumer`, as the service does after its next sync. A test can make the next request of an operation fail with any error code and retry hint, close the stream, inspect acknowledged notification IDs and pending notifications, and pair through `connect()` with simulated consent. Events and notifications use the wire format of the [shared fixtures](fixtures/mvp.json).
+
+| Operation | Node.js | Python |
+| --- | --- | --- |
+| Create the fake | `new FakeCalendarService({ calendarId, features, events, rooms, freeBusy })` from `gabriel-calendar/testing` | `FakeCalendarService(calendar_id=..., features=..., events=..., rooms=..., free_busy=...)` from `gabriel_calendar.testing` |
+| Attach a client | `new CalendarClient(fake.clientOptions())` | `CalendarClient(**fake.client_options())` |
+| Pair through consent | `CalendarClient.connect({ baseUrl: fake.baseUrl, token: fake.enrollmentToken, fetch: fake.fetch })` | `CalendarClient.connect(base_url=fake.base_url, token=fake.enrollment_token, transport=fake.transport)` |
+| Add or replace an event | `fake.putEvent(event)` | `fake.put_event(event)` |
+| Push a notification | `fake.notify({ type, event, changedFields, origin })` | `fake.notify(type, event, changed_fields=..., origin=...)` |
+| Fail the next request | `fake.failNext("ack", { code, retryAfter })` | `fake.fail_next("ack", FakeError(code, retry_after=...))` |
+| Inspect delivery | `fake.acknowledged`, `fake.pending()`, `fake.requests` | `fake.acknowledged`, `fake.pending()`, `fake.requests` |
+
+`ClientOptions.fetch` in Node.js and the `transport` argument in Python accept any replacement HTTP layer.
+
+Calendar selection, calendar management and editing the guest list of an existing event remain in the later design scope.
 
 [Behavior](behavior.md) · [Google Calendar scopes](https://developers.google.com/workspace/calendar/api/auth) · [Conditional updates](https://developers.google.com/workspace/calendar/api/guides/version-resources)
 
@@ -220,6 +258,5 @@ The following paths and SDK operations are reserved in the design for a later ph
 | `POST /calendars` | `client.calendars.create(input)` |
 | `GET /calendars/{calendarId}` | `client.calendars.get(id)` |
 | `PATCH /calendars/{calendarId}` | `client.calendars.update(id, patch)` |
-| `GET /calendars/{calendarId}/events` with time range and other filters | `client.events.list(query)` |
 
 Calendar metadata includes title, description, time zone and access role. Event creation initially supports single events. Writes to an existing recurring event use a concrete instance. `primary` is accepted for list and create operations. Creates accept an `Idempotency-Key` scoped to project, connection and operation. A reused key with a changed body is a conflict. Version-sensitive writes support `If-Match`. Event writes affecting guests require a guest notification policy.

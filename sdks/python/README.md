@@ -78,7 +78,8 @@ SDK v0.5 needs a service with migration 014 for new authorizations. Saved consum
 | Register a handler | `client.on(type, handler)` returns an unsubscribe function, or use `@client.on(type)` |
 | Start and stop SSE | `async with client`, or `await client.start()` and `await client.stop()` |
 | List pending invitations | `await client.events.list_invitations(calendar_id=..., page_cursor=..., limit=...)` |
-| Read an event's current version | `await client.events.get(ref)` |
+| List events in a time range | `await client.events.list(time_min=..., time_max=..., q=..., page_cursor=..., limit=...)` |
+| Read an event with its guests, description and links | `await client.events.get(ref)` |
 | Reply to an invitation | `await client.events.rsvp(ref, status, if_match=...)` |
 | Create an event | `await client.events.create("primary", title=..., start=..., end=..., idempotency_key=..., notify_guests=...)` |
 | Update or cancel | `await client.events.update(ref, start=..., end=..., if_match=..., notify_guests=...)` or `await client.events.cancel(ref, if_match=..., notify_guests=...)` |
@@ -118,5 +119,26 @@ if free is not None:
         rooms=[free.email], idempotency_key="planning-2030-01-03",
     )
 ```
+
+## Tests without network access
+
+`gabriel_calendar.testing` provides `FakeCalendarService`, an in-memory service that runs the SDK over the real wire protocol. Seed events and push notifications in the JSON wire format, script errors and check acknowledgements:
+
+```python
+from gabriel_calendar import CalendarClient
+from gabriel_calendar.testing import FakeCalendarService, FakeError
+
+fake = FakeCalendarService(features=["freebusy"])
+fake.put_event({"ref": {"eventId": "standup"}, "title": "Standup",
+                "start": {"dateTime": "2030-01-03T09:00:00Z"}, "end": {"dateTime": "2030-01-03T09:15:00Z"}})
+client = CalendarClient(**fake.client_options())
+client.on("invitation.received", handle_invitation)
+async with client:
+    notice = fake.notify("invitation.received", fake.get_event("standup"))
+    fake.fail_next("ack", FakeError("PROVIDER_UNAVAILABLE"))
+    # After the handler runs, fake.acknowledged includes notice["notificationId"].
+```
+
+Writes through the client queue a notification with `origin` `this_consumer`, as the service does after its next sync. Pass `transport` to `CalendarClient` to use any other HTTPX transport.
 
 [SDK method reference](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-surface) · [Client examples](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-examples) · [Service operator setup](https://github.com/Easy-Ez/gabriel-calendar/blob/main/docs/zh-CN/testing.md)

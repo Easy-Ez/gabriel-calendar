@@ -38,8 +38,14 @@
         "recurringEventId": "sampleseries",
         "originalStartTime": {
           "date": "2030-01-01"
-        }
-      }
+        },
+        "organizer": {
+          "email": "organizer@example.invalid",
+          "displayName": "Synthetic Organizer"
+        },
+        "attendeeCount": 3
+      },
+      "origin": "other"
     },
     "rsvp": {
       "schemaVersion": 1,
@@ -75,8 +81,14 @@
         "recurringEventId": "sampleseries",
         "originalStartTime": {
           "date": "2030-01-01"
-        }
-      }
+        },
+        "organizer": {
+          "email": "organizer@example.invalid",
+          "displayName": "Synthetic Organizer"
+        },
+        "attendeeCount": 3
+      },
+      "origin": "this_consumer"
     },
     "cancellation": {
       "schemaVersion": 1,
@@ -100,7 +112,8 @@
         "status": "cancelled",
         "recurringEventId": "sampleseries"
       },
-      "reason": "provider_cancelled_or_removed"
+      "reason": "provider_cancelled_or_removed",
+      "origin": "other"
     },
     "providerGap": {
       "schemaVersion": 1,
@@ -263,6 +276,60 @@
           "date": "2030-01-01"
         }
       }
+    },
+    {
+      "schemaVersion": 1,
+      "notificationId": "10000000-0000-4000-8000-000000000001:1",
+      "cursor": "1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "connectionId": "10000000-0000-4000-8000-000000000001",
+      "observedAt": "2030-01-01T00:00:00.000Z",
+      "type": "invitation.received",
+      "changedFields": [
+        "status",
+        "myResponse"
+      ],
+      "ref": {
+        "calendarId": "guest@example.invalid",
+        "eventId": "sampleinvite"
+      },
+      "event": {
+        "ref": {
+          "calendarId": "guest@example.invalid",
+          "eventId": "sampleinvite"
+        },
+        "status": "confirmed",
+        "version": "\"v1\"",
+        "title": "Synthetic invitation",
+        "start": {
+          "dateTime": "2030-01-01T12:00:00+08:00",
+          "timeZone": "Asia/Shanghai"
+        },
+        "end": {
+          "dateTime": "2030-01-01T13:00:00+08:00",
+          "timeZone": "Asia/Shanghai"
+        },
+        "myResponse": "needsAction",
+        "recurringEventId": "sampleseries",
+        "originalStartTime": {
+          "date": "2030-01-01"
+        },
+        "organizer": {
+          "email": "organizer@example.invalid",
+          "displayName": "Synthetic Organizer"
+        },
+        "attendeeCount": 3
+      }
+    },
+    {
+      "schemaVersion": 1,
+      "notificationId": "10000000-0000-4000-8000-000000000001:4",
+      "cursor": "4.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "connectionId": "10000000-0000-4000-8000-000000000001",
+      "observedAt": "2030-01-01T00:00:00.000Z",
+      "type": "connection.gap",
+      "changedFields": [],
+      "reason": "provider_cursor_expired",
+      "origin": "other"
     }
   ],
   "steps": [
@@ -690,9 +757,7 @@
       "capacity": 8,
       "resourceType": "Meeting room",
       "category": "CONFERENCE_ROOM",
-      "features": [
-        "Display"
-      ]
+      "features": ["Display"]
     },
     {
       "email": "c_synthetic02@resource.calendar.google.com",
@@ -774,9 +839,7 @@
             "capacity": 8,
             "resourceType": "Meeting room",
             "category": "CONFERENCE_ROOM",
-            "features": [
-              "Display"
-            ]
+            "features": ["Display"]
           },
           {
             "email": "c_synthetic02@resource.calendar.google.com",
@@ -919,6 +982,326 @@
         "end": {
           "dateTime": "2030-01-03T05:00:00.000Z"
         }
+      }
+    }
+  ],
+  "eventQuery": {
+    "timeMin": "2030-01-03T00:00:00+08:00",
+    "timeMax": "2030-01-04T00:00:00+08:00",
+    "q": "Synthetic",
+    "limit": 1
+  },
+  "eventDetails": [
+    {
+      "ref": {
+        "calendarId": "guest@example.invalid",
+        "eventId": "syntheticdetailed"
+      },
+      "status": "confirmed",
+      "version": "\"detailed\"",
+      "title": "Synthetic planning",
+      "start": {
+        "dateTime": "2030-01-03T02:00:00Z"
+      },
+      "end": {
+        "dateTime": "2030-01-03T03:00:00Z"
+      },
+      "location": "Synthetic Room",
+      "myResponse": "accepted",
+      "organizer": {
+        "email": "organizer@example.invalid",
+        "displayName": "Synthetic Organizer"
+      },
+      "attendeeCount": 2,
+      "creator": {
+        "email": "organizer@example.invalid"
+      },
+      "attendees": [
+        {
+          "email": "organizer@example.invalid",
+          "displayName": "Synthetic Organizer",
+          "responseStatus": "accepted",
+          "organizer": true
+        },
+        {
+          "email": "guest@example.invalid",
+          "responseStatus": "accepted",
+          "self": true
+        },
+        {
+          "email": "c_synthetic01@resource.calendar.google.com",
+          "displayName": "Synthetic Room",
+          "responseStatus": "accepted",
+          "resource": true
+        }
+      ],
+      "description": "Agenda: https://docs.example.invalid/prd",
+      "htmlLink": "https://calendar.example.invalid/event?eid=syntheticdetailed",
+      "hangoutLink": "https://meet.example.invalid/synthetic",
+      "conference": {
+        "name": "Synthetic Meet",
+        "entryPoints": [
+          {
+            "type": "video",
+            "uri": "https://meet.example.invalid/synthetic",
+            "label": "meet.example.invalid/synthetic"
+          },
+          {
+            "type": "phone",
+            "uri": "tel:+1-555-0100"
+          }
+        ]
+      },
+      "attachments": [
+        {
+          "fileUrl": "https://drive.example.invalid/synthetic",
+          "title": "Synthetic PRD",
+          "mimeType": "application/pdf"
+        }
+      ],
+      "eventType": "default",
+      "transparency": "opaque"
+    },
+    {
+      "ref": {
+        "calendarId": "guest@example.invalid",
+        "eventId": "syntheticdeclined"
+      },
+      "status": "confirmed",
+      "version": "\"declined\"",
+      "title": "Synthetic review",
+      "start": {
+        "dateTime": "2030-01-03T06:00:00Z"
+      },
+      "end": {
+        "dateTime": "2030-01-03T06:30:00Z"
+      },
+      "myResponse": "declined",
+      "organizer": {
+        "email": "organizer@example.invalid",
+        "displayName": "Synthetic Organizer"
+      },
+      "attendeeCount": 4,
+      "attendees": [
+        {
+          "email": "guest@example.invalid",
+          "responseStatus": "declined",
+          "self": true
+        }
+      ],
+      "attendeesOmitted": true,
+      "attachments": [],
+      "eventType": "default",
+      "transparency": "opaque"
+    }
+  ],
+  "eventSteps": [
+    {
+      "method": "GET",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/calendars/primary/events?timeMin=2030-01-03T00%3A00%3A00%2B08%3A00&timeMax=2030-01-04T00%3A00%3A00%2B08%3A00&q=Synthetic&limit=1",
+      "status": 200,
+      "payload": {
+        "events": [
+          {
+            "ref": {
+              "calendarId": "guest@example.invalid",
+              "eventId": "syntheticdetailed"
+            },
+            "status": "confirmed",
+            "version": "\"detailed\"",
+            "title": "Synthetic planning",
+            "start": {
+              "dateTime": "2030-01-03T02:00:00Z"
+            },
+            "end": {
+              "dateTime": "2030-01-03T03:00:00Z"
+            },
+            "location": "Synthetic Room",
+            "myResponse": "accepted",
+            "organizer": {
+              "email": "organizer@example.invalid",
+              "displayName": "Synthetic Organizer"
+            },
+            "attendeeCount": 2,
+            "creator": {
+              "email": "organizer@example.invalid"
+            },
+            "attendees": [
+              {
+                "email": "organizer@example.invalid",
+                "displayName": "Synthetic Organizer",
+                "responseStatus": "accepted",
+                "organizer": true
+              },
+              {
+                "email": "guest@example.invalid",
+                "responseStatus": "accepted",
+                "self": true
+              },
+              {
+                "email": "c_synthetic01@resource.calendar.google.com",
+                "displayName": "Synthetic Room",
+                "responseStatus": "accepted",
+                "resource": true
+              }
+            ],
+            "description": "Agenda: https://docs.example.invalid/prd",
+            "htmlLink": "https://calendar.example.invalid/event?eid=syntheticdetailed",
+            "hangoutLink": "https://meet.example.invalid/synthetic",
+            "conference": {
+              "name": "Synthetic Meet",
+              "entryPoints": [
+                {
+                  "type": "video",
+                  "uri": "https://meet.example.invalid/synthetic",
+                  "label": "meet.example.invalid/synthetic"
+                },
+                {
+                  "type": "phone",
+                  "uri": "tel:+1-555-0100"
+                }
+              ]
+            },
+            "attachments": [
+              {
+                "fileUrl": "https://drive.example.invalid/synthetic",
+                "title": "Synthetic PRD",
+                "mimeType": "application/pdf"
+              }
+            ],
+            "eventType": "default",
+            "transparency": "opaque"
+          }
+        ],
+        "nextPageCursor": "synthetic-page-2"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/calendars/primary/events?timeMin=2030-01-03T00%3A00%3A00%2B08%3A00&timeMax=2030-01-04T00%3A00%3A00%2B08%3A00&q=Synthetic&pageCursor=synthetic-page-2&limit=1",
+      "status": 200,
+      "payload": {
+        "events": [
+          {
+            "ref": {
+              "calendarId": "guest@example.invalid",
+              "eventId": "syntheticdeclined"
+            },
+            "status": "confirmed",
+            "version": "\"declined\"",
+            "title": "Synthetic review",
+            "start": {
+              "dateTime": "2030-01-03T06:00:00Z"
+            },
+            "end": {
+              "dateTime": "2030-01-03T06:30:00Z"
+            },
+            "myResponse": "declined",
+            "organizer": {
+              "email": "organizer@example.invalid",
+              "displayName": "Synthetic Organizer"
+            },
+            "attendeeCount": 4,
+            "attendees": [
+              {
+                "email": "guest@example.invalid",
+                "responseStatus": "declined",
+                "self": true
+              }
+            ],
+            "attendeesOmitted": true,
+            "attachments": [],
+            "eventType": "default",
+            "transparency": "opaque"
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/calendars/primary/events?timeMin=2030-01-03T00%3A00%3A00%2B08%3A00&timeMax=2030-01-04T00%3A00%3A00%2B08%3A00&q=Synthetic&pageCursor=synthetic-page-2&limit=1",
+      "status": 400,
+      "payload": {
+        "error": {
+          "code": "INVALID_ARGUMENT",
+          "message": "Invalid request"
+        },
+        "requestId": "10000000-0000-4000-8000-000000000004"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/calendars/guest%40example.invalid/events/syntheticdetailed",
+      "status": 200,
+      "payload": {
+        "ref": {
+          "calendarId": "guest@example.invalid",
+          "eventId": "syntheticdetailed"
+        },
+        "status": "confirmed",
+        "version": "\"detailed\"",
+        "title": "Synthetic planning",
+        "start": {
+          "dateTime": "2030-01-03T02:00:00Z"
+        },
+        "end": {
+          "dateTime": "2030-01-03T03:00:00Z"
+        },
+        "location": "Synthetic Room",
+        "myResponse": "accepted",
+        "organizer": {
+          "email": "organizer@example.invalid",
+          "displayName": "Synthetic Organizer"
+        },
+        "attendeeCount": 2,
+        "creator": {
+          "email": "organizer@example.invalid"
+        },
+        "attendees": [
+          {
+            "email": "organizer@example.invalid",
+            "displayName": "Synthetic Organizer",
+            "responseStatus": "accepted",
+            "organizer": true
+          },
+          {
+            "email": "guest@example.invalid",
+            "responseStatus": "accepted",
+            "self": true
+          },
+          {
+            "email": "c_synthetic01@resource.calendar.google.com",
+            "displayName": "Synthetic Room",
+            "responseStatus": "accepted",
+            "resource": true
+          }
+        ],
+        "description": "Agenda: https://docs.example.invalid/prd",
+        "htmlLink": "https://calendar.example.invalid/event?eid=syntheticdetailed",
+        "hangoutLink": "https://meet.example.invalid/synthetic",
+        "conference": {
+          "name": "Synthetic Meet",
+          "entryPoints": [
+            {
+              "type": "video",
+              "uri": "https://meet.example.invalid/synthetic",
+              "label": "meet.example.invalid/synthetic"
+            },
+            {
+              "type": "phone",
+              "uri": "tel:+1-555-0100"
+            }
+          ]
+        },
+        "attachments": [
+          {
+            "fileUrl": "https://drive.example.invalid/synthetic",
+            "title": "Synthetic PRD",
+            "mimeType": "application/pdf"
+          }
+        ],
+        "eventType": "default",
+        "transparency": "opaque"
       }
     }
   ]

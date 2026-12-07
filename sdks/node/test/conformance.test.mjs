@@ -191,3 +191,97 @@ test("rooms, free/busy, missing scopes and room bookings", { timeout: 3000 }, as
   const latest = await client.events.get(booked.ref);
   assert.equal(latest.version, '"replied"');
 });
+
+test("event list pages and full event details", { timeout: 3000 }, async t => {
+  const { connectionId, consumerId } = fixture;
+  const { baseUrl, grant } = await harness(t, fixture.eventSteps);
+  const client = new CalendarClient({ baseUrl, connectionId, consumerId, getCredential: () => grant });
+  await assert.rejects(client.events.list({ timeMin: fixture.eventQuery.timeMin }), isError("INVALID_ARGUMENT"));
+  const first = await client.events.list(fixture.eventQuery);
+  assert.deepEqual(first, { events: [fixture.eventDetails[0]], nextPageCursor: "synthetic-page-2" });
+  const second = await client.events.list({ ...fixture.eventQuery, pageCursor: first.nextPageCursor });
+  assert.deepEqual(second, { events: [fixture.eventDetails[1]] });
+  await assert.rejects(client.events.list({ ...fixture.eventQuery, pageCursor: first.nextPageCursor }),
+    isError("INVALID_ARGUMENT"));
+  assert.deepEqual(await client.events.get(fixture.eventDetails[0].ref), fixture.eventDetails[0]);
+});
+
+const { FakeCalendarService } = await import("gabriel-calendar/testing");
+
+function until(predicate) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const check = () => {
+      if (predicate()) return resolve();
+      if (Date.now() - started > 2000) return reject(new Error("Timed out"));
+      setTimeout(check, 5);
+    };
+    check();
+  });
+}
+
+test("the in-memory fake serves queries, scripted pushes, acknowledgements and errors", { timeout: 5000 }, async () => {
+  const [detailed, declined] = fixture.eventDetails;
+  const fake = new FakeCalendarService({ calendarId: detailed.ref.calendarId, features: ["rooms"], rooms: fixture.rooms,
+    events: [detailed, declined, fixture.notifications.invitation.event] });
+  const client = new CalendarClient(fake.clientOptions());
+  const page = await client.events.list({ ...fixture.eventQuery, limit: 1 });
+  assert.deepEqual(page.events, [detailed]);
+  assert.deepEqual((await client.events.list({ ...fixture.eventQuery, pageCursor: page.nextPageCursor })).events, [declined]);
+  assert.deepEqual(await client.events.get(detailed.ref), detailed);
+  assert.deepEqual(await client.rooms.list(), fixture.rooms);
+  await assert.rejects(client.freebusy.query(fixture.freeBusyQuery), error => {
+    assert(isError("INSUFFICIENT_SCOPE")(error));
+    assert.deepEqual(error.missingScopes, ["https://www.googleapis.com/auth/calendar.freebusy"]);
+    return true;
+  });
+  fake.failNext("events.get", { code: "PROVIDER_UNAVAILABLE", retryAfter: 2 });
+  await assert.rejects(client.events.get(detailed.ref), error => error.code === "PROVIDER_UNAVAILABLE" &&
+    error.status === 503 && error.retryAfter === 2);
+
+  const received = [];
+  let fail = true;
+  client.on("invitation.received", event => {
+    if (fail) { fail = false; throw new Error("Synthetic handler failure"); }
+    received.push(event);
+  });
+  client.on("event.rsvp_changed", event => { received.push(event); });
+  await client.start();
+  const { invitation } = fixture.notifications;
+  const pushed = fake.notify({ type: "invitation.received", event: invitation.event, changedFields: invitation.changedFields });
+  await until(() => fake.acknowledged.includes(pushed.notificationId));
+  assert.deepEqual(received.map(event => [event.type, event.origin]), [["invitation.received", "other"]]);
+  assert.deepEqual(received[0].event, invitation.event);
+
+  fake.failNext("ack", { code: "PROVIDER_UNAVAILABLE" });
+  const [{ events: [pending] }] = [await client.events.listInvitations()];
+  const answered = await client.events.rsvp(pending.ref, "declined", { ifMatch: pending.version });
+  assert.equal(answered.myResponse, "declined");
+  await until(() => fake.pending().length === 0);
+  assert.deepEqual(received.slice(1).map(event => [event.type, event.origin, event.event.version]),
+    [["event.rsvp_changed", "this_consumer", answered.version]]);
+  await assert.rejects(client.events.rsvp(pending.ref, "accepted", { ifMatch: pending.version }), isError("VERSION_CONFLICT"));
+  await client.stop();
+
+  let gap;
+  client.on("connection.gap", event => { gap = event; });
+  fake.failNext("stream", { code: "CURSOR_EXPIRED" });
+  await assert.rejects(client.start(), isError("CURSOR_EXPIRED"));
+  assert.equal(gap.reason, "cursor_expired");
+  assert(fake.requests.some(request => request.operation === "ack"));
+});
+
+test("the in-memory fake pairs a consumer and grants consented features", { timeout: 3000 }, async () => {
+  const fake = new FakeCalendarService({ consentGrants: ["freebusy"] });
+  const client = await CalendarClient.connect({ baseUrl: fake.baseUrl, token: fake.enrollmentToken, fetch: fake.fetch,
+    openBrowser: url => assert.equal(url, "https://consent.example.invalid/authorize") });
+  assert.equal(client.consumerId, fake.consumerId);
+  assert.deepEqual(await client.getFeatures(), []);
+  assert.deepEqual(await client.authorizeFeatures(["rooms", "freebusy"], { openBrowser: () => {} }), ["freebusy"]);
+  const created = await client.events.create("primary", fixture.roomCreateInput, { idempotencyKey: fixture.roomCreateKey });
+  assert.deepEqual(await client.events.create("primary", fixture.roomCreateInput, { idempotencyKey: fixture.roomCreateKey }),
+    created);
+  const busy = await client.freebusy.query(fixture.freeBusyQuery);
+  assert.deepEqual(Object.keys(busy.calendars), fixture.freeBusyQuery.calendars);
+  assert.deepEqual(fake.pending().map(notice => [notice.type, notice.origin]), [["event.created", "this_consumer"]]);
+});

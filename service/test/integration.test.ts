@@ -120,6 +120,9 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   addFormats.default(ajv);
   const schema = JSON.parse(await readFile(new URL("../../../spec/schema/notification.schema.json", import.meta.url), "utf8"));
   const validate = ajv.compile(schema);
+  const fixture = JSON.parse(await readFile(new URL("../../../spec/fixtures/mvp.json", import.meta.url), "utf8"));
+  for (const notice of Object.values(fixture.notifications)) assert(validate(notice), JSON.stringify(validate.errors));
+  for (const notice of fixture.invalidNotifications) assert(!validate(notice));
 
   const pool = new pg.Pool({ connectionString: process.env.GABRIEL_TEST_DATABASE_URL });
   let stopDelivery = () => {};
@@ -182,6 +185,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   let failCreatedLookup = false;
   let manageCalls = 0;
   let manageStatus = 200;
+  const rangeQueries: Record<string, string>[] = [];
   let fakeError: unknown;
   const fake = createServer((req, res) => {
     void (async () => {
@@ -315,6 +319,22 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
           return failAfterCreate ? send({}, 503) : send(entry);
         }
         assert.equal(url.searchParams.get("singleEvents"), "true");
+        if (url.searchParams.has("timeMin")) {
+          rangeQueries.push(Object.fromEntries(url.searchParams));
+          assert.equal(url.searchParams.get("orderBy"), "startTime");
+          assert.match(url.searchParams.get("fields")!, /^nextPageToken,items\(id,status,etag,/);
+          const offset = Number(url.searchParams.get("pageToken") ?? "0");
+          if (!Number.isInteger(offset)) return send({ error: { code: 400, errors: [{ reason: "invalid" }] } }, 400);
+          const bound = (time: { date?: string; dateTime?: string }) => Date.parse(time.dateTime ?? time.date!);
+          const words = url.searchParams.get("q");
+          const items = [...live.values()].filter(entry => entry.status !== "cancelled" &&
+            bound(entry.end) > Date.parse(url.searchParams.get("timeMin")!) &&
+            bound(entry.start) < Date.parse(url.searchParams.get("timeMax")!) && (!words || entry.summary.includes(words)))
+            .sort((a, b) => bound(a.start) - bound(b.start) || a.id.localeCompare(b.id));
+          const size = Number(url.searchParams.get("maxResults"));
+          return send({ items: items.slice(offset, offset + size),
+            ...(items.length > offset + size ? { nextPageToken: String(offset + size) } : {}) });
+        }
         assert.equal(url.searchParams.get("showDeleted"), "true");
         const sync = url.searchParams.get("syncToken");
         if (sync && invalidateCursor) { invalidateCursor = false; return send({}, 410); }
@@ -782,6 +802,9 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   await service.tick();
   const [notice] = await poll();
   assert.equal(notice.type, "invitation.received");
+  assert.equal(notice.origin, "other");
+  assert.deepEqual(notice.event.organizer, { email: "organizer@example.invalid" });
+  assert.equal(notice.event.attendeeCount, 3);
   const firstFrame = await stream.next();
   assert.equal(firstFrame.event, "notification");
   assert.equal(firstFrame.data.notificationId, notice.notificationId);
@@ -802,6 +825,67 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert.equal(page.events[0].ref.eventId, "baseline");
   assert.equal((await json(await request(invitations + "&pageCursor=" + page.nextPageCursor, reader.credential)))
     .events[0].ref.eventId, "newinvite");
+
+  const range = path + "/calendars/primary/events?timeMin=2029-12-31T00:00:00Z&timeMax=" +
+    encodeURIComponent("2030-01-02T00:00:00+08:00");
+  const firstRange = await json(await request(range + "&limit=1", reader.credential));
+  assert.deepEqual(rangeQueries.at(-1), { singleEvents: "true", orderBy: "startTime", timeMin: "2029-12-31T00:00:00.000Z",
+    timeMax: "2030-01-01T16:00:00.000Z", maxResults: "1", fields: rangeQueries.at(-1)!.fields });
+  assert.deepEqual(firstRange.events.map((item: { ref: { eventId: string } }) => item.ref.eventId), ["baseline"]);
+  const [listed] = firstRange.events;
+  assert.equal(listed.myResponse, "needsAction");
+  assert.equal(listed.attendeeCount, 3);
+  assert.deepEqual(listed.attendees[1], { email: calendar, self: true, responseStatus: "needsAction" });
+  assert.deepEqual([listed.eventType, listed.transparency, listed.attachments], ["default", "opaque", []]);
+  const secondRange = await json(await request(range + "&limit=1&pageCursor=" + encodeURIComponent(firstRange.nextPageCursor),
+    reader.credential));
+  assert.deepEqual(secondRange.events.map((item: { ref: { eventId: string } }) => item.ref.eventId), ["newinvite"]);
+  assert.equal(secondRange.nextPageCursor, undefined);
+  assert.equal((await json(await request(range + "&q=" + encodeURIComponent("No match"), reader.credential))).events.length, 0);
+  assert.equal(rangeQueries.at(-1)!.q, "No match");
+  for (const invalid of ["&timeMax=2030-01-03T00:00:00Z", "&rsvp=needsAction", "&limit=0", "&q=%20", "&pageCursor=a%20b"]) {
+    assert.equal((await request(range + invalid, reader.credential)).status, 400, invalid);
+  }
+  assert.equal((await request(path + "/calendars/primary/events?timeMin=2029-12-31T00:00:00Z", reader.credential)).status, 400);
+  assert.equal((await json(await request(range + "&pageCursor=foreign", reader.credential), 400)).error.code,
+    "INVALID_ARGUMENT");
+  assert.equal((await request(range.replace("/primary/", "/other/"), reader.credential)).status, 404);
+
+  const detailed = { ...invited("detailed"), description: "Agenda\nhttps://docs.example.invalid/prd",
+    htmlLink: "https://calendar.example.invalid/event?eid=detailed", hangoutLink: "https://meet.example.invalid/abc",
+    creator: { email: "creator@example.invalid", displayName: "Synthetic Creator" },
+    conferenceData: { conferenceSolution: { name: "Synthetic Meet" }, entryPoints: [
+      { entryPointType: "video", uri: "https://meet.example.invalid/abc", label: "meet.example.invalid/abc" },
+      { entryPointType: "phone", uri: "tel:+1-555-0100" }, { entryPointType: "more", uri: "not a uri" }] },
+    attachments: [{ fileUrl: "https://drive.example.invalid/file", title: "Synthetic PRD", mimeType: "application/pdf" },
+      { fileUrl: "http://insecure.example.invalid/file" }],
+    eventType: "focusTime", transparency: "transparent",
+    attendees: [...invited("detailed").attendees,
+      { email: room, displayName: "Synthetic Room", resource: true, responseStatus: "accepted" },
+      { email: "optional@example.invalid", optional: true, responseStatus: "tentative" }] };
+  live.set(detailed.id, detailed);
+  const read = await json(await request(path + "/calendars/primary/events/detailed", reader.credential));
+  live.delete(detailed.id);
+  assert.deepEqual(read, {
+    ref: { calendarId: calendar, eventId: "detailed" }, status: "confirmed", version: '"v1"', title: "Synthetic meeting",
+    start: { date: "2030-01-01" }, end: { date: "2030-01-02" }, myResponse: "needsAction",
+    organizer: { email: "organizer@example.invalid" }, attendeeCount: 4,
+    creator: { email: "creator@example.invalid", displayName: "Synthetic Creator" },
+    attendees: [
+      { email: "organizer@example.invalid", responseStatus: "accepted", organizer: true },
+      { email: calendar, responseStatus: "needsAction", self: true },
+      { email: "other@example.invalid", responseStatus: "accepted" },
+      { email: room, displayName: "Synthetic Room", responseStatus: "accepted", resource: true },
+      { email: "optional@example.invalid", responseStatus: "tentative", optional: true },
+    ],
+    description: "Agenda\nhttps://docs.example.invalid/prd", htmlLink: "https://calendar.example.invalid/event?eid=detailed",
+    hangoutLink: "https://meet.example.invalid/abc",
+    conference: { name: "Synthetic Meet", entryPoints: [
+      { type: "video", uri: "https://meet.example.invalid/abc", label: "meet.example.invalid/abc" },
+      { type: "phone", uri: "tel:+1-555-0100" }] },
+    attachments: [{ fileUrl: "https://drive.example.invalid/file", title: "Synthetic PRD", mimeType: "application/pdf" }],
+    eventType: "focusTime", transparency: "transparent",
+  });
   assert.equal((await request(secondReaderPath + "/ack", secondReader.credential, "POST", { cursor: notice.cursor })).status, 400);
   assert.equal((await ack(notice.cursor)).status, 204);
   assert.equal((await ack(notice.cursor)).status, 204);
@@ -819,6 +903,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   await service.tick();
   const [reply] = await poll();
   assert.equal(reply.type, "event.rsvp_changed");
+  assert.equal(reply.origin, "this_consumer", "the reader's own RSVP");
   const noWebhook = await timing(reply);
   assert.equal(noWebhook.webhooks_before_sync, "0");
   assert.equal(noWebhook.webhooks_during_sync, "0");
@@ -826,6 +911,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   const nextFrame = await resumed.next();
   assert.equal(nextFrame.event, "notification");
   assert.equal(nextFrame.data.notificationId, reply.notificationId);
+  assert.equal(nextFrame.data.origin, "other", "another consumer's RSVP");
   assert.equal((await request(streamPath + "/ack", streamReader.credential, "POST", { cursor: nextFrame.data.cursor })).status, 204);
   resumed.stop();
   assert.equal((await ack(reply.cursor)).status, 204);
@@ -921,6 +1007,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   const createNotice = await createStream.next();
   const recoveredNotice = await createStream.next();
   assert.equal(createNotice.data.type, "event.created");
+  assert.deepEqual([createNotice.data.origin, recoveredNotice.data.origin], ["this_consumer", "this_consumer"]);
   assert.deepEqual(createNotice.data.ref, created.ref);
   assert.deepEqual(recoveredNotice.data.ref, recovered.ref);
   const recoveredCursor = recoveredNotice.data.cursor;
@@ -964,6 +1051,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert.equal(movedNotice.type, "event.updated");
   assert.deepEqual(movedNotice.ref, created.ref);
   assert.deepEqual(movedNotice.changedFields, ["start", "end"]);
+  assert.equal(movedNotice.origin, "this_consumer");
   assert.equal((await ack(movedNotice.cursor)).status, 204);
   assert.equal((await request(managed + "/cancel", reader.credential, "POST", {}, previous)).status, 409);
   const currentVersion = { "If-Match": rescheduled.version };
@@ -974,6 +1062,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   await service.tick();
   const removedNotice = (await createStream.next()).data;
   assert.equal(removedNotice.type, "event.cancelled");
+  assert.equal(removedNotice.origin, "this_consumer");
   assert.deepEqual(removedNotice.ref, created.ref);
   assert.equal((await ack(removedNotice.cursor)).status, 204);
   assert(validate(removedNotice), JSON.stringify(validate.errors));
@@ -1074,7 +1163,10 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert.equal((await request(guestPath + "?fields=etag", reader.credential)).status, 400);
   const latest = await json(await request(guestPath, reader.credential));
   assert.deepEqual(await json(await request(createPath + "/" + guestEvent.ref.eventId, reader.credential)), latest);
-  assert.deepEqual(latest, { ...guestMove, version: '"replied"' });
+  const { attendees: replies, attachments, eventType, transparency, ...snapshot } = latest;
+  assert.deepEqual(snapshot, { ...guestMove, version: '"replied"' });
+  assert.deepEqual(replies, [{ email: visitorCalendar, responseStatus: "tentative" }]);
+  assert.deepEqual([attachments, eventType, transparency], [[], "default", "opaque"]);
   assert.equal((await directWrite(request(guestPath + "/cancel", reader.credential, "POST",
     { notifyGuests: true }, { "If-Match": latest.version }))).status, "cancelled");
   assert.equal((await google.readCopy(access, visitorCalendar, guestCopyId!, AbortSignal.timeout(1000)))?.event.status,

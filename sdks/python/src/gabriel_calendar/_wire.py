@@ -20,6 +20,7 @@ SCOPE = re.compile(r"https://www\.googleapis\.com/auth/[a-z.]{1,128}")
 _CURSOR = re.compile(r"[1-9]\d{0,18}\.[A-Za-z0-9_-]{43}", re.ASCII)
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
 _DATE_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", re.ASCII)
+_RESPONSES = ("needsAction", *RSVP_STATUSES)
 _FIELDS = {
     "status": "status", "title": "title", "start": "start", "end": "end",
     "location": "location", "myResponse": "my_response", "recurringEventId": "recurring_event_id",
@@ -56,7 +57,18 @@ class EventTime:
 
 
 @dataclass(frozen=True)
+class Person:
+    """``is_self`` marks the linked account."""
+
+    email: str | None = None
+    display_name: str | None = None
+    is_self: bool = False
+
+
+@dataclass(frozen=True)
 class CalendarEvent:
+    """``attendee_count`` counts the guests Google lists on the copy, excluding rooms and other resources."""
+
     ref: EventRef
     status: str
     version: str | None = None
@@ -67,6 +79,59 @@ class CalendarEvent:
     my_response: str | None = None
     recurring_event_id: str | None = None
     original_start_time: EventTime | None = None
+    organizer: Person | None = None
+    attendee_count: int | None = None
+
+
+@dataclass(frozen=True)
+class Attendee:
+    email: str
+    response_status: str
+    display_name: str | None = None
+    optional: bool = False
+    is_self: bool = False
+    resource: bool = False
+    organizer: bool = False
+
+
+@dataclass(frozen=True)
+class ConferenceEntryPoint:
+    type: str
+    uri: str
+    label: str | None = None
+
+
+@dataclass(frozen=True)
+class Conference:
+    entry_points: tuple[ConferenceEntryPoint, ...] = ()
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class Attachment:
+    file_url: str
+    title: str | None = None
+    mime_type: str | None = None
+
+
+@dataclass(frozen=True)
+class EventDetails(CalendarEvent):
+    """The full event Google reports when it is read. Cancelled events carry only the snapshot fields.
+
+    ``attendees_omitted`` means Google left out other guests. ``event_type`` is Google's type, such as
+    ``default``, ``focusTime``, ``outOfOffice`` or ``workingLocation``.
+    """
+
+    creator: Person | None = None
+    attendees: tuple[Attendee, ...] = ()
+    attendees_omitted: bool = False
+    description: str | None = None
+    html_link: str | None = None
+    hangout_link: str | None = None
+    conference: Conference | None = None
+    attachments: tuple[Attachment, ...] = ()
+    event_type: str | None = None
+    transparency: str | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +146,7 @@ class Notification:
     ref: EventRef | None = None
     event: CalendarEvent | None = None
     reason: str | None = None
+    origin: str | None = None
 
 
 @dataclass(frozen=True)
@@ -174,21 +240,83 @@ def _decode_ref(value: Any) -> EventRef:
     return EventRef(item["calendarId"], item["eventId"])
 
 
-def decode_event(value: Any) -> CalendarEvent:
+def _flag(item: dict[str, Any], field: str) -> bool:
+    require(field not in item or item[field] is True)
+    return field in item
+
+
+def _decode_person(value: Any) -> Person:
     item = object_value(value)
+    require("email" not in item or _text(item["email"], 512))
+    return Person(item.get("email"), _optional_text(item, "displayName"), _flag(item, "self"))
+
+
+def _snapshot_fields(item: dict[str, Any]) -> dict[str, Any]:
     ref = _decode_ref(item.get("ref"))
     require(item.get("status") in ("confirmed", "tentative", "cancelled"))
     require("version" not in item or matches(item["version"], VERSION))
     for field in ("title", "location"):
         require(field not in item or isinstance(item[field], str) and len(item[field]) <= 8192)
-    require("myResponse" not in item or item["myResponse"] in ("needsAction", *RSVP_STATUSES))
+    require("myResponse" not in item or item["myResponse"] in _RESPONSES)
     require("recurringEventId" not in item or matches(item["recurringEventId"], EVENT_ID))
-    return CalendarEvent(
-        ref, item["status"], item.get("version"), item.get("title"),
-        _decode_time(item["start"]) if "start" in item else None,
-        _decode_time(item["end"]) if "end" in item else None,
-        item.get("location"), item.get("myResponse"), item.get("recurringEventId"),
-        _decode_time(item["originalStartTime"]) if "originalStartTime" in item else None,
+    count = item.get("attendeeCount")
+    require(count is None or type(count) is int and count >= 0)
+    return {
+        "ref": ref, "status": item["status"], "version": item.get("version"), "title": item.get("title"),
+        "start": _decode_time(item["start"]) if "start" in item else None,
+        "end": _decode_time(item["end"]) if "end" in item else None,
+        "location": item.get("location"), "my_response": item.get("myResponse"),
+        "recurring_event_id": item.get("recurringEventId"),
+        "original_start_time": _decode_time(item["originalStartTime"]) if "originalStartTime" in item else None,
+        "organizer": _decode_person(item["organizer"]) if "organizer" in item else None, "attendee_count": count,
+    }
+
+
+def decode_event(value: Any) -> CalendarEvent:
+    return CalendarEvent(**_snapshot_fields(object_value(value)))
+
+
+def _decode_attendee(value: Any) -> Attendee:
+    item = object_value(value)
+    require(_text(item.get("email"), 512) and item.get("responseStatus") in _RESPONSES)
+    return Attendee(item["email"], item["responseStatus"], _optional_text(item, "displayName"),
+                    _flag(item, "optional"), _flag(item, "self"), _flag(item, "resource"), _flag(item, "organizer"))
+
+
+def _decode_conference(value: Any) -> Conference:
+    item = object_value(value)
+    points = item.get("entryPoints")
+    require(isinstance(points, list))
+    entries = []
+    for point in map(object_value, points):
+        require(_text(point.get("type"), 64) and _text(point.get("uri"), 4096))
+        entries.append(ConferenceEntryPoint(point["type"], point["uri"], _optional_text(point, "label")))
+    return Conference(tuple(entries), _optional_text(item, "name"))
+
+
+def _decode_attachment(value: Any) -> Attachment:
+    item = object_value(value)
+    require(_text(item.get("fileUrl"), 4096) and ("mimeType" not in item or _text(item["mimeType"], 255)))
+    return Attachment(item["fileUrl"], _optional_text(item, "title"), item.get("mimeType"))
+
+
+def decode_event_details(value: Any) -> EventDetails:
+    item = object_value(value)
+    attendees = item.get("attendees", [])
+    attachments = item.get("attachments", [])
+    require(isinstance(attendees, list) and isinstance(attachments, list)
+            and ("description" not in item or isinstance(item["description"], str))
+            and all(field not in item or _text(item[field], 4096) for field in ("htmlLink", "hangoutLink"))
+            and ("eventType" not in item or _text(item["eventType"], 64))
+            and item.get("transparency", "opaque") in ("opaque", "transparent"))
+    return EventDetails(
+        **_snapshot_fields(item),
+        creator=_decode_person(item["creator"]) if "creator" in item else None,
+        attendees=tuple(map(_decode_attendee, attendees)), attendees_omitted=_flag(item, "attendeesOmitted"),
+        description=item.get("description"), html_link=item.get("htmlLink"), hangout_link=item.get("hangoutLink"),
+        conference=_decode_conference(item["conference"]) if "conference" in item else None,
+        attachments=tuple(map(_decode_attachment, attachments)), event_type=item.get("eventType"),
+        transparency=item.get("transparency"),
     )
 
 
@@ -262,8 +390,10 @@ def decode_notification(value: Any, connection_id: str | None = None) -> Notific
     kind = item.get("type")
     reason = item.get("reason")
     ref = event = None
+    origin = item.get("origin")
     if kind == "connection.gap":
-        require(reason == "provider_cursor_expired" and "ref" not in item and "event" not in item and not fields)
+        require(reason == "provider_cursor_expired" and "ref" not in item and "event" not in item and not fields
+                and "origin" not in item)
     else:
         require(kind in CALENDAR_TYPES and fields)
         ref = _decode_ref(item.get("ref"))
@@ -273,9 +403,10 @@ def decode_notification(value: Any, connection_id: str | None = None) -> Notific
             require(reason == "provider_cancelled_or_removed" and event.status == "cancelled")
         else:
             require("reason" not in item and event.status != "cancelled")
+        require(origin in ("this_consumer", "other"))
     return Notification(
         1, item["notificationId"], cursor, bound, kind, item["observedAt"],
-        tuple(_FIELDS[field] for field in fields), ref, event, reason,
+        tuple(_FIELDS[field] for field in fields), ref, event, reason, origin,
     )
 
 
