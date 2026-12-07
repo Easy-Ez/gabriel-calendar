@@ -26,6 +26,7 @@ __all__ = ["FakeCalendarService", "FakeError", "FakeOperation"]
 FakeOperation = Literal[
     "connect", "status", "authorizeFeatures", "events.list", "events.get", "events.listInvitations", "events.create",
     "events.update", "events.cancel", "events.rsvp", "rooms.list", "rooms.listBuildings", "freebusy.query", "stream", "ack",
+    "reset",
 ]
 _STATUSES = {
     "INVALID_ARGUMENT": 400, "AUTH_REQUIRED": 401, "FORBIDDEN": 403, "INSUFFICIENT_SCOPE": 403, "NOT_FOUND": 404,
@@ -63,6 +64,22 @@ class _Failure(Exception):
 
 def _fail(code: str, **extra: Any) -> NoReturn:
     raise _Failure(FakeError(code, **extra))
+
+
+def _optional_str(value: Any) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _room(email: str) -> bool:
+    return email.lower().endswith("@resource.calendar.google.com")
+
+
+def _emails(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(email, str) and "@" in email for email in value):
+        _fail("INVALID_ARGUMENT")
+    return value
 
 
 def _token() -> str:
@@ -157,6 +174,7 @@ class FakeCalendarService:
         self._creates: dict[str, tuple[str, str]] = {}
         self._sessions: dict[str, str] = {}
         self._reader: _Reader | None = None
+        self._expired = False
         self._checkpoint = 0
         self._sequence = 0
         self._created = 0
@@ -226,6 +244,15 @@ class FakeCalendarService:
     def fail_next(self, operation: FakeOperation, error: FakeError, times: int = 1) -> None:
         """Makes the next ``times`` requests of an operation fail. A failing ``stream`` fails before it opens."""
         self._failures.extend((operation, error) for _ in range(times))
+
+    def expire_cursor(self) -> None:
+        """Simulates retention overtaking the consumer.
+
+        The stream and acknowledgements return ``CURSOR_EXPIRED`` until the client resets its cursor, which skips every
+        pending notification.
+        """
+        self._expired = True
+        self.close_stream(FakeError("CURSOR_EXPIRED"))
 
     def close_stream(self, error: FakeError | None = None) -> None:
         """Closes the open stream, optionally sending an error event first, as the service does before it disconnects."""
@@ -326,6 +353,8 @@ class FakeCalendarService:
                 return "stream", consumer, lambda *_: self._stream()
             if parts[5] == "ack" and method == "POST":
                 return "ack", consumer, lambda body, _: self._ack(body)
+            if parts[5] == "reset" and method == "POST":
+                return "reset", consumer, lambda *_: self._reset()
         if len(parts) >= 6 and parts[3] == "calendars" and parts[5] == "events":
             calendar = parts[4]
             if calendar not in ("primary", self.calendar_id):
@@ -384,7 +413,14 @@ class FakeCalendarService:
         result = self._free_busy(query) if self._free_busy else {calendar: {"busy": []} for calendar in calendars}
         return _json({"timeMin": query["timeMin"], "timeMax": query["timeMax"], "calendars": result})
 
+    def _reset(self) -> httpx.Response:
+        if self._expired:
+            self._expired, self._checkpoint = False, self._sequence
+        return httpx.Response(204)
+
     def _stream(self) -> httpx.Response:
+        if self._expired:
+            _fail("CURSOR_EXPIRED")
         if self._reader is not None:
             _fail("READER_BUSY", retry_after=1)
         reader = _Reader(self)
@@ -394,6 +430,8 @@ class FakeCalendarService:
         return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=reader)
 
     def _ack(self, body: dict[str, Any]) -> httpx.Response:
+        if self._expired:
+            _fail("CURSOR_EXPIRED")
         notice = next((item for item in self._notices if item["cursor"] == body.get("cursor")), None)
         if notice is None:
             _fail("INVALID_ARGUMENT")
@@ -458,20 +496,28 @@ class FakeCalendarService:
                 _fail("IDEMPOTENCY_CONFLICT")
             return _json(_snapshot(self._events.get(event_id) or _fail("NOT_FOUND")), 201)
         title, show_as = body.get("title"), body.get("showAs", "busy")
-        guests, rooms = body.get("guests", []), body.get("rooms", [])
+        guests, rooms = _emails(body.get("guests")), _emails(body.get("rooms"))
+        description, location, conference = body.get("description"), body.get("location"), body.get("conference")
         if (not isinstance(title, str) or not title.strip() or show_as not in ("busy", "free")
-                or (guests and type(body.get("notifyGuests")) is not bool)):
+                or any(map(_room, guests)) or not all(map(_room, rooms))
+                or (guests and type(body.get("notifyGuests")) is not bool)
+                or not _optional_str(description) or not _optional_str(location) or conference not in (None, "meet")):
             _fail("INVALID_ARGUMENT")
         start, end = _date_time(body.get("start")), _date_time(body.get("end"))
         if end <= start:
             _fail("INVALID_ARGUMENT")
         own = {"email": self.calendar_id, "self": True}
+        event_id = f"fake{self._created + 1}"
+        meet = f"https://meet.example.invalid/{event_id}"
         event = self.put_event({
-            "ref": {"eventId": f"fake{self._created + 1}"}, "title": title, "start": {"dateTime": _iso(start)},
+            "ref": {"eventId": event_id}, "title": title, "start": {"dateTime": _iso(start)},
             "end": {"dateTime": _iso(end)}, "organizer": own, "creator": own,
             "transparency": "transparent" if show_as == "free" else "opaque",
             "attendees": [{"email": email, "responseStatus": "needsAction"} for email in guests]
             + [{"email": email, "responseStatus": "needsAction", "resource": True} for email in rooms],
+            **({"description": description} if description else {}), **({"location": location} if location else {}),
+            **({"hangoutLink": meet, "conference": {"name": "Google Meet", "entryPoints": [{"type": "video", "uri": meet}]}}
+               if conference else {}),
         })
         self._creates[key] = (fingerprint, event["ref"]["eventId"])
         self._write("event.created", event, ["status", "title", "start", "end"])
@@ -492,17 +538,43 @@ class FakeCalendarService:
             _fail("FORBIDDEN")
         if version != event.get("version"):
             _fail("VERSION_CONFLICT")
-        guests = any(not attendee.get("resource") and not (attendee.get("self") and attendee.get("organizer"))
-                     for attendee in event.get("attendees", []))
+        def is_guest(attendee: dict[str, Any]) -> bool:
+            return not attendee.get("resource") and not (attendee.get("self") and attendee.get("organizer"))
+
+        before: list[dict[str, Any]] = event.get("attendees", [])
+        add = _emails(body.get("addGuests"))
+        remove = {email.lower() for email in _emails(body.get("removeGuests"))}
+        if (any(map(_room, [*add, *remove]))
+                or any(email.lower() in remove or email.lower() == self.calendar_id.lower() for email in add)):
+            _fail("INVALID_ARGUMENT")
+        kept = [attendee for attendee in before if not (is_guest(attendee) and attendee["email"].lower() in remove)]
+        listed = {attendee["email"].lower() for attendee in kept}
+        after = kept + [{"email": email, "responseStatus": "needsAction"} for email in add if email.lower() not in listed]
         notify = body.get("notifyGuests")
-        if (notify is not None and type(notify) is not bool) or (guests and notify is None):
+        has_guests = any(is_guest(attendee) for attendee in [*before, *after])
+        if (notify is not None and type(notify) is not bool) or (has_guests and notify is None):
             _fail("INVALID_ARGUMENT")
         if not update:
             event["status"] = "cancelled"
             self._write("event.cancelled", {"ref": event["ref"], "status": "cancelled"}, ["status"])
             return _json({"ref": event["ref"], "status": "cancelled"})
-        changed = {**copy.deepcopy(event), "version": self._next_version()}
-        fields = []
+        names = ("title", "start", "end", "description", "location", "addGuests", "removeGuests")
+        if not any(name in body for name in names) or not _optional_str(body.get("description")) \
+                or not _optional_str(body.get("location")):
+            _fail("INVALID_ARGUMENT")
+        changed = {**copy.deepcopy(event), "version": self._next_version(), "attendees": after,
+                   "attendeeCount": sum(1 for attendee in after if not attendee.get("resource"))}
+        fields: list[str] = []
+        for name in ("description", "location"):
+            if name not in body:
+                continue
+            if body[name]:
+                changed[name] = body[name]
+            else:
+                changed.pop(name, None)
+            # The description is not a tracked field, so changing only the description sends no notification.
+            if name == "location" and body[name] != event.get("location", ""):
+                fields.append(name)
         if "title" in body:
             if not isinstance(body["title"], str) or not body["title"].strip():
                 _fail("INVALID_ARGUMENT")
@@ -514,16 +586,15 @@ class FakeCalendarService:
                 _fail("INVALID_ARGUMENT")
             changed.update(start={"dateTime": _iso(start)}, end={"dateTime": _iso(end)})
             fields += ["start", "end"]
-        if not fields:
-            _fail("INVALID_ARGUMENT")
         self._events[event_id] = changed
-        self._write("event.updated", changed, fields)
+        if fields:
+            self._write("event.updated", changed, fields)
         return _json(_snapshot(changed))
 
     def _rsvp(self, event_id: str, body: dict[str, Any], request: httpx.Request) -> httpx.Response:
         event = self._writable(event_id)
-        status = body.get("status")
-        if status not in ("accepted", "tentative", "declined"):
+        status, comment = body.get("status"), body.get("comment")
+        if status not in ("accepted", "tentative", "declined") or not _optional_str(comment):
             _fail("INVALID_ARGUMENT")
         if event.get("organizer", {}).get("self") or "myResponse" not in event:
             _fail("FORBIDDEN")
@@ -531,7 +602,8 @@ class FakeCalendarService:
         if version and version != event.get("version"):
             _fail("VERSION_CONFLICT")
         changed = {**copy.deepcopy(event), "version": self._next_version(), "myResponse": status}
-        changed["attendees"] = [{**attendee, "responseStatus": status} if attendee.get("self") else attendee
+        reply = {"responseStatus": status, **({"comment": comment} if comment is not None else {})}
+        changed["attendees"] = [{**attendee, **reply} if attendee.get("self") else attendee
                                 for attendee in changed.get("attendees", [])]
         self._events[event_id] = changed
         if event["myResponse"] != status:

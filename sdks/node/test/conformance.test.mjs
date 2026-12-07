@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import test from "node:test";
-import { CalendarClient, CalendarError, decodeNotification } from "gabriel-calendar";
+import { CalendarClient, CalendarError, decodeNotification, isRetryable } from "gabriel-calendar";
 
 const fixture = JSON.parse(await readFile(new URL("../../../spec/fixtures/mvp.json", import.meta.url), "utf8"));
 const credential = () => randomBytes(32).toString("base64url");
@@ -108,15 +108,17 @@ test("shared SSE lifecycle, failed handler, lost ack, reconnect, gaps and writes
     processed.push(event.notificationId);
   });
   client.on("event.rsvp_changed", event => { processed.push(event.notificationId); });
-  let resolveGap;
-  const gap = new Promise(resolve => { resolveGap = resolve; });
+  const gaps = [];
   client.on("connection.gap", event => {
     if (event.reason === "provider_cursor_expired") processed.push(event.notificationId);
-    else resolveGap(event);
+    else gaps.push(event.error.code);
   });
+  // After the expired cursor's gap, the listener resets the cursor and resumes until the auth failure.
+  const auth = new Promise(resolve => client.on("auth.required", resolve));
   await client.start();
-  assert.equal((await gap).error.code, "CURSOR_EXPIRED");
+  assert.equal((await auth).error.code, "AUTH_REQUIRED");
   await client.stop();
+  assert.deepEqual(gaps, ["CURSOR_EXPIRED"]);
   assert.deepEqual(retries, fixture.expectedRetries);
   assert.deepEqual(processed, Object.values(fixture.notifications).filter(event => event.type !== "event.cancelled")
     .map(event => event.notificationId));
@@ -206,6 +208,36 @@ test("event list pages and full event details", { timeout: 3000 }, async t => {
   assert.deepEqual(await client.events.get(fixture.eventDetails[0].ref), fixture.eventDetails[0]);
 });
 
+test("meeting details, guest changes, RSVP comments and the retry contract", { timeout: 3000 }, async t => {
+  const { connectionId, consumerId } = fixture;
+  const { baseUrl, grant } = await harness(t, fixture.writeSteps);
+  const client = new CalendarClient({ baseUrl, connectionId, consumerId, getCredential: () => grant });
+  const options = { idempotencyKey: fixture.meetingKey };
+  await assert.rejects(client.events.create("primary", { ...fixture.meetingInput, conference: "zoom" }, options),
+    isError("INVALID_ARGUMENT"));
+  const pending = await client.events.create("primary", fixture.meetingInput, options).catch(error => error);
+  assert(isRetryable(pending) && pending.code === "SYNC_PENDING" && pending.retryAfter === 2);
+  const meeting = await client.events.create("primary", fixture.meetingInput, options);
+  assert.equal(meeting.location, fixture.meetingInput.location);
+  await assert.rejects(client.events.update(meeting.ref, fixture.guestUpdate, { ifMatch: meeting.version }),
+    isError("INVALID_ARGUMENT"));
+  const unknown = await client.events.update(meeting.ref, fixture.guestUpdate, { ifMatch: meeting.version, notifyGuests: true })
+    .catch(error => error);
+  assert(unknown.code === "OUTCOME_UNKNOWN" && !isRetryable(unknown));
+  const updated = await client.events.update(meeting.ref, fixture.guestUpdate, { ifMatch: meeting.version, notifyGuests: true });
+  assert.equal(updated.attendeeCount, 1);
+  const invite = { calendarId: "guest@example.invalid", eventId: "sampleinvite" };
+  const reply = await client.events.rsvp(invite, "accepted", { ifMatch: '"v2"', comment: fixture.rsvpComment });
+  assert.equal(reply.myResponse, "accepted");
+  for (const code of ["NETWORK_ERROR", "PROVIDER_UNAVAILABLE", "INTERNAL", "RATE_LIMITED", "SYNC_PENDING", "CONNECTION_BUSY"]) {
+    assert(isRetryable(new CalendarError(code)), code);
+  }
+  for (const code of ["OUTCOME_UNKNOWN", "VERSION_CONFLICT", "CURSOR_EXPIRED", "AUTH_REQUIRED", "INVALID_ARGUMENT"]) {
+    assert(!isRetryable(new CalendarError(code)), code);
+  }
+  assert(!isRetryable(new Error("NETWORK_ERROR")));
+});
+
 const { FakeCalendarService } = await import("gabriel-calendar/testing");
 
 function until(predicate) {
@@ -263,12 +295,41 @@ test("the in-memory fake serves queries, scripted pushes, acknowledgements and e
   await assert.rejects(client.events.rsvp(pending.ref, "accepted", { ifMatch: pending.version }), isError("VERSION_CONFLICT"));
   await client.stop();
 
-  let gap;
-  client.on("connection.gap", event => { gap = event; });
-  fake.failNext("stream", { code: "CURSOR_EXPIRED" });
-  await assert.rejects(client.start(), isError("CURSOR_EXPIRED"));
-  assert.equal(gap.reason, "cursor_expired");
-  assert(fake.requests.some(request => request.operation === "ack"));
+  const gaps = [];
+  client.on("connection.gap", event => { gaps.push(event.reason); });
+  await client.start();
+  const skipped = fake.notify({ type: "event.updated", event: detailed, changedFields: ["title"] });
+  fake.expireCursor();
+  await until(() => fake.requests.some(request => request.operation === "reset") && fake.pending().length === 0);
+  assert.deepEqual(gaps, ["cursor_expired"]);
+  assert(!fake.acknowledged.includes(skipped.notificationId));
+  const resumed = fake.notify({ type: "event.rsvp_changed", event: declined });
+  await until(() => fake.acknowledged.includes(resumed.notificationId));
+  await client.stop();
+});
+
+test("the in-memory fake writes meeting details, guest changes and RSVP comments", { timeout: 3000 }, async () => {
+  const invitation = { ...fixture.notifications.invitation.event,
+    attendees: [{ email: "guest@example.invalid", responseStatus: "needsAction", self: true }] };
+  const fake = new FakeCalendarService({ calendarId: "guest@example.invalid", events: [invitation], echoWrites: false });
+  const client = new CalendarClient(fake.clientOptions());
+  const meeting = await client.events.create("primary", fixture.meetingInput, { idempotencyKey: fixture.meetingKey });
+  const details = await client.events.get(meeting.ref);
+  assert.equal(details.description, fixture.meetingInput.description);
+  assert.match(details.hangoutLink, /^https:\/\/meet\.example\.invalid\//);
+  assert.equal(details.conference.entryPoints[0].uri, details.hangoutLink);
+  await assert.rejects(client.events.update(meeting.ref, { addGuests: ["attendee@example.invalid"] },
+    { ifMatch: meeting.version }), isError("INVALID_ARGUMENT"));
+  const invited = await client.events.update(meeting.ref, { addGuests: ["attendee@example.invalid"], location: "" },
+    { ifMatch: meeting.version, notifyGuests: false });
+  assert.equal(invited.attendeeCount, 1);
+  assert.equal(invited.location, undefined);
+  const removed = await client.events.update(meeting.ref, { removeGuests: ["attendee@example.invalid"] },
+    { ifMatch: invited.version, notifyGuests: true });
+  assert.equal(removed.attendeeCount, 0);
+  await client.events.rsvp(invitation.ref, "accepted", { comment: fixture.rsvpComment });
+  const self = (await client.events.get(invitation.ref)).attendees.find(attendee => attendee.self);
+  assert.deepEqual([self.responseStatus, self.comment], ["accepted", fixture.rsvpComment]);
 });
 
 test("the in-memory fake pairs a consumer and grants consented features", { timeout: 3000 }, async () => {

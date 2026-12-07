@@ -43,6 +43,22 @@ class CalendarError(Exception):
         self.missing_scopes = missing_scopes
 
 
+_RETRYABLE = frozenset({
+    "NETWORK_ERROR", "NETWORK_TIMEOUT", "PROVIDER_UNAVAILABLE", "INTERNAL", "RATE_LIMITED", "SYNC_PENDING",
+    "CONNECTION_BUSY",
+})
+
+
+def is_retryable(error: BaseException) -> bool:
+    """Whether the same call can succeed later.
+
+    Wait ``retry_after`` seconds when it is set, otherwise back off exponentially. Repeated writes stay safe: a create
+    with the same idempotency key, an update or cancellation with the same ``if_match``. ``OUTCOME_UNKNOWN`` is not
+    retryable as is: repeat a create with the same key, and read the event before other writes.
+    """
+    return isinstance(error, CalendarError) and error.code in _RETRYABLE
+
+
 @dataclass(frozen=True)
 class EventRef:
     calendar_id: str
@@ -92,6 +108,8 @@ class Attendee:
     is_self: bool = False
     resource: bool = False
     organizer: bool = False
+    comment: str | None = None
+    """The note the attendee sent with the response."""
 
 
 @dataclass(frozen=True)
@@ -280,7 +298,8 @@ def _decode_attendee(value: Any) -> Attendee:
     item = object_value(value)
     require(_text(item.get("email"), 512) and item.get("responseStatus") in _RESPONSES)
     return Attendee(item["email"], item["responseStatus"], _optional_text(item, "displayName"),
-                    _flag(item, "optional"), _flag(item, "self"), _flag(item, "resource"), _flag(item, "organizer"))
+                    _flag(item, "optional"), _flag(item, "self"), _flag(item, "resource"), _flag(item, "organizer"),
+                    _optional_text(item, "comment"))
 
 
 def _decode_conference(value: Any) -> Conference:

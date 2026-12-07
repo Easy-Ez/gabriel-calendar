@@ -142,10 +142,10 @@ Periodic sync covers missed Google callbacks. On reconnect, the same consumer re
 
 ## Highlights
 
-- **Invitation workflows.** Listen for new invitations, list invitations that need a reply, and set your own RSVP to accepted, tentative, or declined.
+- **Invitation workflows.** Listen for new invitations, list invitations that need a reply, and set your own RSVP to accepted, tentative, or declined, optionally with a note to the organizer.
 - **Meeting details.** List the meetings in a time range, including declined ones, and read a meeting's organizer, guests and their replies, description, Meet link and attachments. Notifications tell whether your own consumer's write caused the change.
-- **Durable delivery.** The SDK reconnects and resumes from the last acknowledged notification. It acknowledges a notification after its handlers succeed.
-- **Event writes.** Once connected, create single timed events with an idempotency key or update and cancel events you organize using their current version. Pass `notifyGuests` or `notify_guests` explicitly when guests are involved.
+- **Durable delivery.** The SDK reconnects and resumes from the last acknowledged notification. It acknowledges a notification after its handlers succeed. After an outage longer than the retention period it reports the gap and continues with the same grant. `isRetryable` tells which errors to retry.
+- **Event writes.** Once connected, create single timed events with a description, location and Google Meet link using an idempotency key, or update, invite and remove guests, and cancel events you organize using their current version. Pass `notifyGuests` or `notify_guests` explicitly when guests are involved.
 - **Rooms and availability.** List your Google Workspace organization's meeting rooms, check when you, coworkers and rooms are busy, and book a room by adding it to an event you create.
 
 ## Service and development
@@ -158,7 +158,7 @@ npm test
 npm run test:python
 ```
 
-Both SDKs ship an in-memory fake service for application tests without network access. [Test doubles](spec/api.md#test-doubles)
+Both SDKs ship an in-memory fake service for application tests without network access. [Test doubles](spec/api.md#test-doubles) · [Hosting the SDK in a Node.js daemon](docs/sdk-integration.md)
 
 [Contributing](CONTRIBUTING.md)
 

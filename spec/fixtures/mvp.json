@@ -651,6 +651,25 @@
       "body": {
         "cursor": "4.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
       }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/consumers/10000000-0000-4000-8000-000000000002/reset",
+      "status": 204
+    },
+    {
+      "method": "GET",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/consumers/10000000-0000-4000-8000-000000000002/stream",
+      "status": 200,
+      "stream": [],
+      "streamError": {
+        "error": {
+          "code": "AUTH_REQUIRED",
+          "message": "Synthetic error"
+        },
+        "requestId": "10000000-0000-4000-8000-000000000004",
+        "status": 401
+      }
     }
   ],
   "authError": {
@@ -1302,6 +1321,184 @@
         ],
         "eventType": "default",
         "transparency": "opaque"
+      }
+    }
+  ],
+  "meetingInput": {
+    "title": "Synthetic planning",
+    "start": "2030-01-05T09:00:00Z",
+    "end": "2030-01-05T09:30:00Z",
+    "description": "Agenda\n- scope\n- dates",
+    "location": "Floor 7",
+    "conference": "meet"
+  },
+  "meetingKey": "synthetic-meet-01",
+  "guestUpdate": {
+    "description": "",
+    "location": "Floor 8",
+    "addGuests": [
+      "attendee@example.invalid"
+    ],
+    "removeGuests": [
+      "former@example.invalid"
+    ]
+  },
+  "rsvpComment": "See you there",
+  "writeSteps": [
+    {
+      "method": "POST",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/calendars/primary/events",
+      "idempotencyKey": "synthetic-meet-01",
+      "status": 409,
+      "body": {
+        "title": "Synthetic planning",
+        "start": "2030-01-05T09:00:00Z",
+        "end": "2030-01-05T09:30:00Z",
+        "description": "Agenda\n- scope\n- dates",
+        "location": "Floor 7",
+        "conference": "meet"
+      },
+      "payload": {
+        "error": {
+          "code": "SYNC_PENDING",
+          "message": "Synthetic error"
+        },
+        "requestId": "10000000-0000-4000-8000-000000000004"
+      },
+      "retryAfter": 2
+    },
+    {
+      "method": "POST",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/calendars/primary/events",
+      "idempotencyKey": "synthetic-meet-01",
+      "status": 201,
+      "body": {
+        "title": "Synthetic planning",
+        "start": "2030-01-05T09:00:00Z",
+        "end": "2030-01-05T09:30:00Z",
+        "description": "Agenda\n- scope\n- dates",
+        "location": "Floor 7",
+        "conference": "meet"
+      },
+      "payload": {
+        "ref": {
+          "calendarId": "guest@example.invalid",
+          "eventId": "syntheticmeet"
+        },
+        "status": "confirmed",
+        "version": "\"meet-1\"",
+        "title": "Synthetic planning",
+        "start": {
+          "dateTime": "2030-01-05T09:00:00Z"
+        },
+        "end": {
+          "dateTime": "2030-01-05T09:30:00Z"
+        },
+        "location": "Floor 7",
+        "organizer": {
+          "email": "guest@example.invalid",
+          "self": true
+        },
+        "attendeeCount": 0
+      }
+    },
+    {
+      "method": "PATCH",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/calendars/guest%40example.invalid/events/syntheticmeet",
+      "ifMatch": "\"meet-1\"",
+      "status": 502,
+      "body": {
+        "description": "",
+        "location": "Floor 8",
+        "addGuests": [
+          "attendee@example.invalid"
+        ],
+        "removeGuests": [
+          "former@example.invalid"
+        ],
+        "notifyGuests": true
+      },
+      "payload": {
+        "error": {
+          "code": "OUTCOME_UNKNOWN",
+          "message": "Synthetic error"
+        },
+        "requestId": "10000000-0000-4000-8000-000000000004"
+      }
+    },
+    {
+      "method": "PATCH",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/calendars/guest%40example.invalid/events/syntheticmeet",
+      "ifMatch": "\"meet-1\"",
+      "status": 200,
+      "body": {
+        "description": "",
+        "location": "Floor 8",
+        "addGuests": [
+          "attendee@example.invalid"
+        ],
+        "removeGuests": [
+          "former@example.invalid"
+        ],
+        "notifyGuests": true
+      },
+      "payload": {
+        "ref": {
+          "calendarId": "guest@example.invalid",
+          "eventId": "syntheticmeet"
+        },
+        "status": "confirmed",
+        "version": "\"meet-2\"",
+        "title": "Synthetic planning",
+        "start": {
+          "dateTime": "2030-01-05T09:00:00Z"
+        },
+        "end": {
+          "dateTime": "2030-01-05T09:30:00Z"
+        },
+        "location": "Floor 8",
+        "organizer": {
+          "email": "guest@example.invalid",
+          "self": true
+        },
+        "attendeeCount": 1
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/connections/10000000-0000-4000-8000-000000000001/calendars/guest%40example.invalid/events/sampleinvite/rsvp",
+      "ifMatch": "\"v2\"",
+      "status": 200,
+      "body": {
+        "status": "accepted",
+        "comment": "See you there"
+      },
+      "payload": {
+        "ref": {
+          "calendarId": "guest@example.invalid",
+          "eventId": "sampleinvite"
+        },
+        "status": "confirmed",
+        "version": "\"v3\"",
+        "title": "Synthetic invitation",
+        "start": {
+          "dateTime": "2030-01-01T12:00:00+08:00",
+          "timeZone": "Asia/Shanghai"
+        },
+        "end": {
+          "dateTime": "2030-01-01T13:00:00+08:00",
+          "timeZone": "Asia/Shanghai"
+        },
+        "myResponse": "accepted",
+        "recurringEventId": "sampleseries",
+        "originalStartTime": {
+          "date": "2030-01-01"
+        },
+        "organizer": {
+          "email": "organizer@example.invalid",
+          "displayName": "Synthetic Organizer"
+        },
+        "attendeeCount": 3
       }
     }
   ]

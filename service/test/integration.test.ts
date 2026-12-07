@@ -146,7 +146,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
     baseUrl: "https://calendar.example.invalid", googleClientId: "synthetic-web-client", googleClientSecret: nonce(),
     dataKey: randomBytes(32), adminTokenDigest: digest(adminToken),
     tickMs: 5, catchupMs: 10_000, retentionMs: 60_000, renewLeadMs: 60_000,
-    trustProxy: true, enrollmentPerMinute: 10_000,
+    trustProxy: true, enrollmentPerMinute: 10_000, requestsPerMinute: 10_000,
   };
   const live = new Map([["baseline", invited("baseline")]]);
   const createdEvents = new Map<string, ReturnType<typeof invited>>();
@@ -185,6 +185,7 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   let failCreatedLookup = false;
   let manageCalls = 0;
   let manageStatus = 200;
+  let meetUnavailable = false;
   const rangeQueries: Record<string, string>[] = [];
   let fakeError: unknown;
   const fake = createServer((req, res) => {
@@ -290,15 +291,25 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
       if (path === eventsPath) {
         if (req.method === "POST") {
           createCalls++;
-          const { id, summary, start, end, transparency, reminders, extendedProperties, attendees, ...other } = JSON.parse(await data());
+          const { id, summary, start, end, transparency, reminders, extendedProperties, attendees, description, location,
+            conferenceData, ...other } = JSON.parse(await data());
           assert.match(id, /^[a-f0-9]{32}$/);
           assert.equal(transparency, "transparent");
           assert.deepEqual(reminders, { useDefault: false });
           assert.deepEqual(other, {});
+          assert.equal(url.searchParams.get("conferenceDataVersion"), conferenceData ? "1" : null);
+          if (conferenceData) {
+            assert.deepEqual(conferenceData, { createRequest: { requestId: id, conferenceSolutionKey: { type: "hangoutsMeet" } } });
+            if (meetUnavailable) return send({ error: { code: 400, errors: [{ reason: "invalid" }] } }, 400);
+          }
           if (createdEvents.has(id)) return send({}, 409);
+          const meet = conferenceData && { hangoutLink: "https://meet.example.invalid/syn-thet-ic",
+            conferenceData: { conferenceSolution: { name: "Google Meet" },
+              entryPoints: [{ entryPointType: "video", uri: "https://meet.example.invalid/syn-thet-ic" }] } };
           const entry = { id, summary, start, end, status: "confirmed", etag: '"created"', iCalUID: id + "@provider.example.invalid",
             updated: "2029-12-31T23:59:59.500Z",
-            organizer: { email: calendar, self: true }, attendees: attendees ?? [], extendedProperties };
+            organizer: { email: calendar, self: true }, attendees: attendees ?? [], extendedProperties,
+            ...(description === undefined ? {} : { description }), ...(location === undefined ? {} : { location }), ...meet };
           const people = (attendees ?? []).filter((attendee: { resource?: boolean }) => !attendee.resource);
           const resources = (attendees ?? []).filter((attendee: { resource?: boolean }) => attendee.resource);
           if (resources.length) {
@@ -380,8 +391,8 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
           }
           assert.equal(req.method, "PATCH");
           const update = JSON.parse(await data());
-          assert.deepEqual(Object.keys(update).sort(), ["end", "start"]);
-          const changed = { ...entry, ...update, etag: '"updated"' };
+          assert(Object.keys(update).every(key => ["start", "end", "description", "location", "attendees"].includes(key)));
+          const changed = { ...entry, ...update, etag: entry.etag === '"updated"' ? '"updated2"' : '"updated"' };
           live.set(id, changed);
           changes.push(changed);
           if (withGuests && mode === "all") visitorChanges.push({ ...changed, id: "copy" + id, updated: "2029-12-31T23:59:59.500Z",
@@ -396,8 +407,9 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
         assert.equal(patch.attendees.length, 1);
         assert.equal(patch.attendees[0].email, calendar);
         if (patchStatus !== 200) return send({}, patchStatus);
+        const { responseStatus, comment } = patch.attendees[0];
         const updated = { ...entry, etag: '"v2"', attendees: entry.attendees.map(attendee =>
-          attendee.self ? { ...attendee, responseStatus: patch.attendees[0].responseStatus } : attendee) };
+          attendee.self ? { ...attendee, responseStatus, ...(comment === undefined ? {} : { comment }) } : attendee) };
         live.set(id, updated);
         changes.push(updated);
         return send(updated);
@@ -892,13 +904,18 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert.deepEqual(await poll(), []);
   assert.equal((await request(rsvp, teamToken, "PUT", { status: "tentative" })).status, 401);
   assert.equal((await request(rsvp, reader.credential, "PUT", { status: "tentative", attendee: "other@example.invalid" })).status, 400);
+  for (const comment of ["\u0000", "x".repeat(1025), 7]) {
+    assert.equal((await request(rsvp, reader.credential, "PUT", { status: "tentative", comment })).status, 400);
+  }
   assert.equal((await request(rsvp, reader.credential, "PUT", { status: "tentative" }, { "If-Match": '"stale"' })).status, 409);
   patchStatus = 503;
   assert.equal((await json(await request(rsvp, reader.credential, "PUT", { status: "tentative" }), 502)).error.code,
     "OUTCOME_UNKNOWN");
   patchStatus = 200;
-  const confirmed = await json(await request(rsvp, reader.credential, "PUT", { status: "tentative" }));
+  const confirmed = await json(await request(rsvp, reader.credential, "PUT",
+    { status: "tentative", comment: "Joining late\nafter standup" }));
   assert.equal(confirmed.myResponse, "tentative");
+  assert.equal((live.get(newInvite.id)?.attendees.find(attendee => attendee.self) as { comment?: string } | undefined)?.comment, "Joining late\nafter standup");
   assert.equal(live.get(newInvite.id)?.attendees.find(attendee => attendee.email === "other@example.invalid")?.responseStatus, "accepted");
   await service.tick();
   const [reply] = await poll();
@@ -1192,9 +1209,66 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
     "POST", {}, { "If-Match": booked.version }))).status, "cancelled");
   assert.equal(guestWrites.length, 6);
 
+  const meeting = { ...input, title: "Synthetic Meet", rooms: [room], description: "Agenda\n- one\n- two",
+    location: "Floor 7", conference: "meet" };
+  for (const invalid of [{ conference: "zoom" }, { description: "\u0000" }, { location: "two\nlines" },
+    { description: "x".repeat(8193) }, { guests: [room], notifyGuests: false }]) {
+    assert.equal((await request(createPath, reader.credential, "POST", { ...meeting, ...invalid },
+      { "Idempotency-Key": "synthetic-invalid-meet" })).status, 400);
+  }
+  meetUnavailable = true;
+  assert.equal((await json(await request(createPath, reader.credential, "POST", meeting,
+    { "Idempotency-Key": "synthetic-meet-unavailable" }), 400)).error.code, "INVALID_ARGUMENT");
+  meetUnavailable = false;
+  const meetEvent = await json(await request(createPath, reader.credential, "POST", meeting,
+    { "Idempotency-Key": "synthetic-meet" }), 201);
+  assert.equal(meetEvent.location, "Floor 7");
+  assert.equal(meetEvent.attendeeCount, 0);
+  const meetPath = canonicalPath + "/" + meetEvent.ref.eventId;
+  const meetDetails = await json(await request(meetPath, reader.credential));
+  assert.equal(meetDetails.description, meeting.description);
+  assert.equal(meetDetails.hangoutLink, "https://meet.example.invalid/syn-thet-ic");
+  assert.deepEqual(meetDetails.conference.entryPoints, [{ type: "video", uri: "https://meet.example.invalid/syn-thet-ic" }]);
+  const meetVersion = { "If-Match": meetEvent.version };
+  for (const invalid of [{ addGuests: [visitorCalendar] }, { addGuests: [room], notifyGuests: false },
+    { addGuests: [calendar], notifyGuests: false }, { addGuests: [visitorCalendar], removeGuests: [visitorCalendar],
+      notifyGuests: false }, { location: "a\tb" }, { guests: [visitorCalendar], notifyGuests: false }]) {
+    assert.equal((await request(meetPath, reader.credential, "PATCH", invalid, meetVersion)).status, 400);
+  }
+  const withGuest = await json(await request(meetPath, reader.credential, "PATCH",
+    { description: "", location: "Floor 8", addGuests: [visitorCalendar], notifyGuests: false }, meetVersion));
+  assert.equal(withGuest.location, "Floor 8");
+  assert.equal(withGuest.attendeeCount, 1);
+  assert.deepEqual(live.get(meetEvent.ref.eventId)!.attendees, [{ email: room, resource: true }, { email: visitorCalendar }]);
+  assert.equal((live.get(meetEvent.ref.eventId) as { description?: string }).description, "");
+  assert.equal((await request(meetPath, reader.credential, "PATCH", { removeGuests: [visitorCalendar] },
+    { "If-Match": withGuest.version })).status, 400);
+  const removed = await json(await request(meetPath, reader.credential, "PATCH",
+    { removeGuests: [visitorCalendar.toUpperCase()], notifyGuests: false }, { "If-Match": withGuest.version }));
+  assert.equal(removed.attendeeCount, 0);
+  assert.deepEqual(live.get(meetEvent.ref.eventId)!.attendees, [{ email: room, resource: true }]);
+  assert.equal((await json(await request(meetPath + "/cancel", reader.credential, "POST", {},
+    { "If-Match": removed.version }))).status, "cancelled");
+  assert.deepEqual(guestWrites.slice(6), ["PATCH:none"]);
+
   await pool.query("UPDATE notifications SET observed_at=now()-interval '2 minutes' WHERE connection_id=$1", [connectionId]);
   await service.tick();
   assert.equal((await json(await request(secondReaderPath + "/notifications", secondReader.credential), 410)).error.code, "CURSOR_EXPIRED");
+  const checkpoint = async (consumer: string) =>
+    (await pool.query("SELECT checkpoint FROM consumers WHERE id=$1", [consumer])).rows[0].checkpoint;
+  const readerCheckpoint = await checkpoint(reader.consumerId);
+  assert.equal((await request(secondReaderPath + "/reset", reader.credential, "POST")).status, 401);
+  assert.equal((await request(secondReaderPath + "/reset", secondReader.credential, "POST", { cursor: "x" })).status, 400);
+  assert.equal((await request(readerPath + "/reset", reader.credential, "POST")).status, 204);
+  assert.equal(await checkpoint(reader.consumerId), readerCheckpoint, "a consumer inside the window keeps its place");
+  assert.equal((await request(secondReaderPath + "/reset", secondReader.credential, "POST")).status, 204);
+  const { rows: [newest] } = await pool.query(`SELECT greatest(pruned_through,
+    coalesce((SELECT max(seq) FROM notifications WHERE connection_id=$1),0))::text AS seq FROM connections WHERE id=$1`,
+  [connectionId]);
+  assert.notEqual(newest.seq, "0");
+  assert.equal(await checkpoint(secondReader.consumerId), newest.seq);
+  assert.equal((await request(secondReaderPath + "/reset", secondReader.credential, "POST")).status, 204);
+  assert.deepEqual((await json(await request(secondReaderPath + "/notifications", secondReader.credential))).notifications, []);
   assert.deepEqual(await poll(), []);
   assert(refreshes > 0);
   revoke = true;

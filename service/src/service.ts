@@ -31,6 +31,11 @@ type Session = {
 type Consumer = { checkpoint: string };
 type CreateRequest = { event_id: string; request_digest: string; confirmed: boolean };
 
+/** Google rejects a write it cannot apply, such as a conference the account cannot create, with 400. */
+function writeError(error: GoogleError) {
+  return error.status === 400 ? new ApiError("INVALID_ARGUMENT") : providerError(error);
+}
+
 function elapsed(start: Date | null, finish: Date | null) {
   return start && finish ? Math.max(0, finish.getTime() - start.getTime()) : null;
 }
@@ -625,6 +630,35 @@ export class CalendarService {
     }
   }
 
+  /**
+   * Moves a consumer that retention overtook to the newest notification, so it resumes without pairing again.
+   * A consumer still inside the retention window keeps its checkpoint, which makes a repeated reset harmless.
+   */
+  async resetCursor(bearer: string, id: string, consumer: string) {
+    await this.grant(bearer, id, consumer);
+    const db = await this.pool.connect();
+    try {
+      await transaction(db, async () => {
+        const { rows: [connection] } = await db.query<Connection>(
+          "SELECT * FROM connections WHERE id=$1 FOR SHARE", [id]);
+        if (!connection) throw new ApiError("NOT_FOUND");
+        this.active(connection);
+        const { rows: [reader] } = await db.query<Consumer>(
+          `SELECT checkpoint FROM consumers WHERE id=$1 AND connection_id=$2 AND grant_digest=$3
+           AND NOT revoked FOR UPDATE`, [consumer, id, digest(bearer)]);
+        if (!reader) throw new ApiError("AUTH_REQUIRED");
+        const expired = await this.expiredThrough(db, id, connection.pruned_through);
+        if (BigInt(reader.checkpoint) >= BigInt(expired)) return;
+        const { rows: [latest] } = await db.query<{ seq: string }>(
+          "SELECT greatest($2::bigint,coalesce(max(seq),0)) AS seq FROM notifications WHERE connection_id=$1", [id, expired]);
+        await db.query("UPDATE consumers SET checkpoint=$2 WHERE id=$1", [consumer, latest!.seq]);
+        await this.wakeDelivery(db, id);
+      });
+    } finally {
+      db.release();
+    }
+  }
+
   async invitations(bearer: string, id: string, calendar: string, after: string, limit: number) {
     await this.grant(bearer, id);
     const connection = await this.connection(id);
@@ -671,7 +705,7 @@ export class CalendarService {
       [id, event.ref.eventId, version, consumer]).catch(() => log({ operation: "event_write", code: "INTERNAL" }));
   }
 
-  async rsvp(bearer: string, id: string, calendar: string, event: string, status: Rsvp, version?: string) {
+  async rsvp(bearer: string, id: string, calendar: string, event: string, status: Rsvp, version?: string, comment?: string) {
     await this.grant(bearer, id);
     const result = await this.exclusive(id, async db => {
       const consumer = await this.grant(bearer, id, undefined, db);
@@ -680,11 +714,11 @@ export class CalendarService {
       if (calendar !== connection.calendar_id) throw new ApiError("NOT_FOUND");
       try {
         const confirmed = await this.withAccess(db, connection,
-          access => this.google.rsvp(access, calendar, event, status, version));
+          access => this.google.rsvp(access, calendar, event, status, version, comment));
         await this.recordWrite(db, id, consumer, confirmed);
         return confirmed;
       } catch (error) {
-        if (error instanceof GoogleError) throw providerError(error);
+        if (error instanceof GoogleError) throw writeError(error);
         throw error;
       } finally {
         await db.query("UPDATE connections SET revision=revision+1 WHERE id=$1", [id]);
@@ -722,7 +756,7 @@ export class CalendarService {
         write = await this.withAccess(db, connection, access =>
           this.google.create(access, connection.calendar_id, saved.event_id, marker, input, !inserted, saved.confirmed));
       } catch (error) {
-        if (error instanceof GoogleError) throw providerError(error);
+        if (error instanceof GoogleError) throw writeError(error);
         throw error;
       }
       if (!saved.confirmed) {
@@ -749,7 +783,7 @@ export class CalendarService {
         await this.recordWrite(db, id, consumer, write.event);
         return write;
       } catch (error) {
-        if (error instanceof GoogleError) throw providerError(error);
+        if (error instanceof GoogleError) throw writeError(error);
         throw error;
       }
     });

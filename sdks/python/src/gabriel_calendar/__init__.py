@@ -23,14 +23,14 @@ from ._wire import (
     Attachment, Attendee, Building, BusyPeriod, CalendarBusy, CalendarError, CalendarEvent, Conference,
     ConferenceEntryPoint, EventDetails, EventRef, EventTime, FreeBusyError, FreeBusyResult, Notification, Person, Room,
     Rsvp, decode_building, decode_event, decode_event_details, decode_free_busy, decode_notification, decode_room,
-    matches, object_value, require, validated_url,
+    is_retryable, matches, object_value, require, validated_url,
 )
 
 __all__ = [
     "Attachment", "Attendee", "Building", "BusyPeriod", "CalendarBusy", "CalendarClient", "CalendarError", "CalendarEvent",
     "CalendarFeature", "Conference", "ConferenceEntryPoint", "EventDetails", "EventPage", "EventRef", "EventTime",
     "FreeBusyError", "FreeBusyResult", "Grant", "InvitationPage", "LifecycleEvent", "Notification", "Person", "Room",
-    "Rsvp", "decode_notification",
+    "Rsvp", "decode_notification", "is_retryable",
 ]
 
 Credential = Callable[[], str | Awaitable[str]]
@@ -267,9 +267,16 @@ def _retryable(error: CalendarError) -> bool:
     )
 
 
+def _optional_str(value: object) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _guest_list(value: object) -> bool:
+    return value is None or (isinstance(value, builtins.list) and len(value) <= 12
+                             and all(isinstance(email, str) for email in value))
+
+
 def _terminal(error: CalendarError) -> LifecycleEvent:
-    if error.code == "CURSOR_EXPIRED":
-        return LifecycleEvent("connection.gap", error=error, reason="cursor_expired")
     if error.code == "AUTH_REQUIRED":
         return LifecycleEvent("auth.required", error=error)
     return LifecycleEvent("connection.error", error=error)
@@ -292,9 +299,13 @@ class _Events:
         self, calendar_id: str, *, title: str, start: str, end: str, idempotency_key: str,
         show_as: Literal["busy", "free"] | None = None,
         guests: builtins.list[str] | None = None, notify_guests: bool | None = None,
-        rooms: builtins.list[str] | None = None,
+        rooms: builtins.list[str] | None = None, description: str | None = None, location: str | None = None,
+        conference: Literal["meet"] | None = None,
     ) -> CalendarEvent:
-        """``rooms`` takes room resource emails from ``rooms.list()`` and adds them as resource attendees."""
+        """``rooms`` takes room resource emails from ``rooms.list()`` and adds them as resource attendees.
+
+        ``conference="meet"`` adds a Google Meet conference; read the event afterwards for ``hangout_link``.
+        """
         require(
             matches(calendar_id, CALENDAR_ID) and matches(idempotency_key, re.compile(r"[A-Za-z0-9_-]{1,128}"))
             and all(isinstance(value, str) for value in (title, start, end))
@@ -304,7 +315,9 @@ class _Events:
             and (rooms is None or (isinstance(rooms, list) and len(rooms) <= 4
                                   and all(isinstance(room, str) for room in rooms)))
             and (notify_guests is None or type(notify_guests) is bool)
-            and (not guests or notify_guests is not None), "INVALID_ARGUMENT",
+            and (not guests or notify_guests is not None)
+            and _optional_str(description) and _optional_str(location) and conference in (None, "meet"),
+            "INVALID_ARGUMENT",
         )
         path = f"{self._client._path}/calendars/{quote(calendar_id, safe='')}/events"
         body: dict[str, Any] = {"title": title, "start": start, "end": end}
@@ -316,6 +329,9 @@ class _Events:
             body["notifyGuests"] = notify_guests
         if rooms is not None:
             body["rooms"] = rooms
+        for key, value in (("description", description), ("location", location), ("conference", conference)):
+            if value is not None:
+                body[key] = value
         event = decode_event(await self._client._call(
             path, method="POST", body=body, idempotency_key=idempotency_key,
         ))
@@ -325,19 +341,29 @@ class _Events:
     async def update(
         self, ref: EventRef, *, if_match: str, title: str | None = None,
         start: str | None = None, end: str | None = None, notify_guests: bool | None = None,
+        description: str | None = None, location: str | None = None,
+        add_guests: builtins.list[str] | None = None, remove_guests: builtins.list[str] | None = None,
     ) -> CalendarEvent:
-        require((title is not None or start is not None or end is not None)
+        """An empty ``description`` or ``location`` clears it. Changing guests requires ``notify_guests``."""
+        fields: dict[str, Any] = {
+            "title": title, "start": start, "end": end, "description": description, "location": location,
+            "addGuests": add_guests, "removeGuests": remove_guests,
+        }
+        require(any(value is not None for value in fields.values())
                 and (title is None or isinstance(title, str))
-                and ((start is None and end is None) or (isinstance(start, str) and isinstance(end, str))),
+                and ((start is None and end is None) or (isinstance(start, str) and isinstance(end, str)))
+                and _optional_str(description) and _optional_str(location)
+                and _guest_list(add_guests) and _guest_list(remove_guests)
+                and (not (add_guests or remove_guests) or notify_guests is not None),
                 "INVALID_ARGUMENT")
-        patch = {key: value for key, value in (("title", title), ("start", start), ("end", end)) if value is not None}
+        patch = {key: value for key, value in fields.items() if value is not None}
         return await self._manage(ref, if_match, notify_guests, patch)
 
     async def cancel(self, ref: EventRef, *, if_match: str, notify_guests: bool | None = None) -> CalendarEvent:
         return await self._manage(ref, if_match, notify_guests)
 
     async def _manage(
-        self, ref: EventRef, if_match: str, notify_guests: bool | None, patch: dict[str, str] | None = None,
+        self, ref: EventRef, if_match: str, notify_guests: bool | None, patch: dict[str, Any] | None = None,
     ) -> CalendarEvent:
         require(isinstance(ref, EventRef) and matches(ref.calendar_id, CALENDAR_ID)
                 and matches(ref.event_id, EVENT_ID) and matches(if_match, VERSION)
@@ -394,15 +420,20 @@ class _Events:
     ) -> InvitationPage:
         return await self._client.list_invitations(calendar_id=calendar_id, page_cursor=page_cursor, limit=limit)
 
-    async def rsvp(self, ref: EventRef, status: Rsvp, *, if_match: str | None = None) -> CalendarEvent:
+    async def rsvp(
+        self, ref: EventRef, status: Rsvp, *, if_match: str | None = None, comment: str | None = None,
+    ) -> CalendarEvent:
+        """``comment`` is the note sent to the organizer with the response, up to 1,024 characters."""
         require(
             isinstance(ref, EventRef) and matches(ref.calendar_id, CALENDAR_ID) and matches(ref.event_id, EVENT_ID)
-            and status in RSVP_STATUSES and (if_match is None or matches(if_match, VERSION)), "INVALID_ARGUMENT",
+            and status in RSVP_STATUSES and (if_match is None or matches(if_match, VERSION))
+            and (comment is None or isinstance(comment, str) and len(comment) <= 1024), "INVALID_ARGUMENT",
         )
         path = f"{self._client._path}/calendars/{quote(ref.calendar_id, safe='')}/events/{quote(ref.event_id, safe='')}/rsvp"
-        event = decode_event(await self._client._call(
-            path, method="PUT", body={"status": status}, if_match=if_match,
-        ))
+        body: dict[str, Any] = {"status": status}
+        if comment is not None:
+            body["comment"] = comment
+        event = decode_event(await self._client._call(path, method="PUT", body=body, if_match=if_match))
         require(event.ref == ref)
         return event
 
@@ -659,9 +690,24 @@ class CalendarClient:
                             require(opened and kind == "notification")
                             await self._process(decode_notification(_frame_data(raw), self.connection_id), run)
                             attempt = 0
-                except CalendarError as error:
+                except CalendarError as failure:
                     if run.stopping:
                         break
+                    error = failure
+                    if error.code == "CURSOR_EXPIRED":
+                        # Reset only after the gap handlers succeed, so a crash in between reports the gap again.
+                        try:
+                            await self._emit(
+                                LifecycleEvent("connection.gap", error=error, reason="cursor_expired"), run, strict=True)
+                            if run.abandoned or run.stopping:
+                                break
+                            require(await self._call(self._reader + "/reset", method="POST") is None)
+                            attempt = 0
+                            continue
+                        except CalendarError as reset_failure:
+                            if run.stopping:
+                                break
+                            error = reset_failure
                     if not _retryable(error):
                         if not run.ready.done():
                             run.ready.set_exception(error)

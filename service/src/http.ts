@@ -3,13 +3,15 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError, calendarId, callbackPath, clientAddress, digest, eventId, log, opaque, record, text, uuid, webhookPath } from "./core.js";
-import { createInput, eventsQuery, freeBusyInput, guestNotification, responses, updateInput, validVersion } from "./google.js";
+import {
+  createInput, eventsQuery, freeBusyInput, guestNotification, responses, rsvpComment, updateInput, validVersion,
+} from "./google.js";
 import type { Feature, GoogleWrite, Rsvp } from "./google.js";
 import type { CalendarService } from "./service.js";
 import { admin } from "./admin.js";
 import { RateLimiter } from "./rate-limit.js";
 
-const bodyLimit = 6144;
+const bodyLimit = 65_536;
 type Reply = { status: number; body?: object | string; googleConfirmedAt?: number };
 const ok = (body: object, status = 200): Reply => ({ status, body });
 const writeReply = ({ event, googleConfirmedAt }: GoogleWrite, status = 200): Reply =>
@@ -177,6 +179,12 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
         await service.ack(credential, id, consumer, input.cursor);
         return noContent;
       }
+      if (parts[6] === "reset" && method === "POST") {
+        query(url, []);
+        await body(req, [], true);
+        await service.resetCursor(credential, id, consumer);
+        return noContent;
+      }
     }
   }
   if (parts[4] === "calendars" && parts[6] === "events") {
@@ -185,7 +193,8 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
       query(url, []);
       const key = header(req, "idempotency-key");
       if (!key || !/^[A-Za-z0-9_-]{1,128}$/.test(key)) throw new ApiError("INVALID_ARGUMENT");
-      const input = createInput(await body(req, ["title", "start", "end", "showAs", "guests", "notifyGuests", "rooms"]));
+      const input = createInput(await body(req, ["title", "start", "end", "showAs", "guests", "notifyGuests", "rooms",
+        "description", "location", "conference"]));
       return writeReply(await service.create(credential, id, calendar, key, input), 201);
     }
     if (parts.length === 7 && method === "GET") {
@@ -214,19 +223,21 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
       const event = segment(parts[7], eventId);
       const version = header(req, "if-match");
       if (!validVersion(version)) throw new ApiError("INVALID_ARGUMENT");
-      const input = await body(req, update ? ["title", "start", "end", "notifyGuests"] : ["notifyGuests"]);
+      const input = await body(req, update
+        ? ["title", "start", "end", "description", "location", "addGuests", "removeGuests", "notifyGuests"]
+        : ["notifyGuests"]);
       return writeReply(await service.manage(credential, id, calendar, event, version, guestNotification(input.notifyGuests),
         update ? updateInput(input) : undefined));
     }
     if (parts.length === 9 && parts[8] === "rsvp" && method === "PUT") {
       query(url, []);
       const event = segment(parts[7], eventId);
-      const input = await body(req, ["status"]);
+      const input = await body(req, ["status", "comment"]);
       const version = header(req, "if-match");
       if (!responses.includes(input.status as Rsvp) || (version !== undefined && !validVersion(version))) {
         throw new ApiError("INVALID_ARGUMENT");
       }
-      return ok(await service.rsvp(credential, id, calendar, event, input.status as Rsvp, version));
+      return ok(await service.rsvp(credential, id, calendar, event, input.status as Rsvp, version, rsvpComment(input.comment)));
     }
   }
   throw new ApiError("NOT_FOUND");
