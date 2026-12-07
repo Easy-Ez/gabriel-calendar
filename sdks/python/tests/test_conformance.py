@@ -10,7 +10,9 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from gabriel_calendar import CalendarClient, CalendarError, Notification, Person, decode_notification
+from gabriel_calendar import (
+    CalendarClient, CalendarError, EventRef, Notification, Person, decode_notification, is_retryable,
+)
 from gabriel_calendar.testing import FakeCalendarService, FakeError
 
 FIXTURE = json.loads((Path(__file__).resolve().parents[3] / "spec/fixtures/mvp.json").read_text())
@@ -193,8 +195,9 @@ class Conformance(unittest.IsolatedAsyncioTestCase):
                     processed.append(event.notification_id)
                 else:
                     gaps.append(event.error.code)
-                    terminal.set()
 
+            # After the expired cursor's gap, the listener resets the cursor and resumes until the auth failure.
+            client.on("auth.required", lambda _: terminal.set())
             async with asyncio.timeout(8), client:
                 await terminal.wait()
             self.assertEqual(gaps, ["CURSOR_EXPIRED"])
@@ -314,6 +317,40 @@ class EventQueries(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await client.events.get(event.ref), event)
 
 
+class Writes(unittest.IsolatedAsyncioTestCase):
+    async def test_meeting_details_guest_changes_rsvp_comments_and_retries(self):
+        raw, patch = FIXTURE["meetingInput"], FIXTURE["guestUpdate"]
+        guests = dict(description=patch["description"], location=patch["location"],
+                      add_guests=patch["addGuests"], remove_guests=patch["removeGuests"])
+        with harness(self, FIXTURE["writeSteps"]) as (base, _, grant):
+            client = _client(base, grant)
+            options = dict(title=raw["title"], start=raw["start"], end=raw["end"], description=raw["description"],
+                           location=raw["location"], idempotency_key=FIXTURE["meetingKey"])
+            with self.assertRaisesRegex(CalendarError, "INVALID_ARGUMENT"):
+                await client.events.create("primary", **options, conference="zoom")
+            with self.assertRaises(CalendarError) as pending:
+                await client.events.create("primary", **options, conference="meet")
+            self.assertEqual((pending.exception.code, pending.exception.retry_after), ("SYNC_PENDING", 2))
+            self.assertTrue(is_retryable(pending.exception))
+            meeting = await client.events.create("primary", **options, conference="meet")
+            self.assertEqual(meeting.location, raw["location"])
+            with self.assertRaisesRegex(CalendarError, "INVALID_ARGUMENT"):
+                await client.events.update(meeting.ref, **guests, if_match=meeting.version)
+            with self.assertRaises(CalendarError) as unknown:
+                await client.events.update(meeting.ref, **guests, if_match=meeting.version, notify_guests=True)
+            self.assertFalse(is_retryable(unknown.exception))
+            updated = await client.events.update(meeting.ref, **guests, if_match=meeting.version, notify_guests=True)
+            self.assertEqual(updated.attendee_count, 1)
+            invite = EventRef("guest@example.invalid", "sampleinvite")
+            reply = await client.events.rsvp(invite, "accepted", if_match='"v2"', comment=FIXTURE["rsvpComment"])
+            self.assertEqual(reply.my_response, "accepted")
+        for code in ("NETWORK_ERROR", "PROVIDER_UNAVAILABLE", "INTERNAL", "RATE_LIMITED", "SYNC_PENDING", "CONNECTION_BUSY"):
+            self.assertTrue(is_retryable(CalendarError(code)), code)
+        for code in ("OUTCOME_UNKNOWN", "VERSION_CONFLICT", "CURSOR_EXPIRED", "AUTH_REQUIRED", "INVALID_ARGUMENT"):
+            self.assertFalse(is_retryable(CalendarError(code)), code)
+        self.assertFalse(is_retryable(RuntimeError("NETWORK_ERROR")))
+
+
 class Fake(unittest.IsolatedAsyncioTestCase):
     async def test_queries_pushes_acknowledgements_and_errors(self):
         detailed, declined = FIXTURE["eventDetails"]
@@ -363,11 +400,41 @@ class Fake(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(CalendarError, "VERSION_CONFLICT"):
                 await client.events.rsvp(pending.ref, "accepted", if_match=pending.version)
         gaps = []
-        client.on("connection.gap", gaps.append)
-        fake.fail_next("stream", FakeError("CURSOR_EXPIRED"))
-        with self.assertRaisesRegex(CalendarError, "CURSOR_EXPIRED"):
-            await client.start()
-        self.assertEqual(gaps[0].reason, "cursor_expired")
+        client.on("connection.gap", lambda event: gaps.append(event.reason))
+        async with client:
+            skipped = fake.notify("event.updated", detailed, changed_fields=["title"])
+            fake.expire_cursor()
+            await _until(lambda: any(item[0] == "reset" for item in fake.requests) and not fake.pending())
+            self.assertEqual(gaps, ["cursor_expired"])
+            self.assertNotIn(skipped["notificationId"], fake.acknowledged)
+            resumed = fake.notify("event.rsvp_changed", declined)
+            await _until(lambda: resumed["notificationId"] in fake.acknowledged)
+
+    async def test_meeting_details_guest_changes_and_rsvp_comments(self):
+        invitation = {**FIXTURE["notifications"]["invitation"]["event"],
+                      "attendees": [{"email": "guest@example.invalid", "responseStatus": "needsAction", "self": True}]}
+        fake = FakeCalendarService(calendar_id="guest@example.invalid", events=[invitation], echo_writes=False)
+        client = CalendarClient(**fake.client_options())
+        raw = FIXTURE["meetingInput"]
+        meeting = await client.events.create(
+            "primary", title=raw["title"], start=raw["start"], end=raw["end"], description=raw["description"],
+            location=raw["location"], conference="meet", idempotency_key=FIXTURE["meetingKey"])
+        details = await client.events.get(meeting.ref)
+        self.assertEqual(details.description, raw["description"])
+        self.assertTrue(details.hangout_link.startswith("https://meet.example.invalid/"))
+        self.assertEqual(details.conference.entry_points[0].uri, details.hangout_link)
+        with self.assertRaisesRegex(CalendarError, "INVALID_ARGUMENT"):
+            await client.events.update(meeting.ref, add_guests=["attendee@example.invalid"], if_match=meeting.version)
+        invited = await client.events.update(meeting.ref, add_guests=["attendee@example.invalid"], location="",
+                                             if_match=meeting.version, notify_guests=False)
+        self.assertEqual((invited.attendee_count, invited.location), (1, None))
+        removed = await client.events.update(meeting.ref, remove_guests=["attendee@example.invalid"],
+                                             if_match=invited.version, notify_guests=True)
+        self.assertEqual(removed.attendee_count, 0)
+        ref = EventRef("guest@example.invalid", invitation["ref"]["eventId"])
+        await client.events.rsvp(ref, "accepted", comment=FIXTURE["rsvpComment"])
+        [own] = [attendee for attendee in (await client.events.get(ref)).attendees if attendee.is_self]
+        self.assertEqual((own.response_status, own.comment), ("accepted", FIXTURE["rsvpComment"]))
 
     async def test_pairing_and_feature_consent(self):
         fake = FakeCalendarService(consent_grants=["freebusy"])

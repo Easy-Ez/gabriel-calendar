@@ -11,7 +11,7 @@ import type {
   Notification, ProviderGap, Room, Rsvp,
 } from "./wire.js";
 
-export { CalendarError, decodeNotification } from "./wire.js";
+export { CalendarError, decodeNotification, isRetryable } from "./wire.js";
 export type {
   Attachment, Attendee, Building, BusyPeriod, CalendarBusy, CalendarEvent, CalendarNotification, ConferenceEntryPoint,
   EventDetails, EventRef, EventTime, FreeBusyError, FreeBusyQuery, FreeBusyResult, Notification, Person, ProviderGap,
@@ -58,9 +58,22 @@ export interface CreateEventInput {
   title: string; start: string; end: string; showAs?: "busy" | "free"; guests?: string[];
   /** Room resource emails from `rooms.list()`, added as resource attendees. */
   rooms?: string[];
+  description?: string;
+  location?: string;
+  /** Adds a Google Meet conference. Read the event afterwards for `hangoutLink` and `conference`. */
+  conference?: "meet";
 }
 export interface CreateEventOptions { idempotencyKey: string; notifyGuests?: boolean }
-export interface UpdateEventPatch { title?: string; start?: string; end?: string }
+export interface UpdateEventPatch {
+  title?: string; start?: string; end?: string;
+  /** An empty string clears the field. */
+  description?: string;
+  location?: string;
+  /** Guest emails to invite or remove. Changing guests requires `notifyGuests`. Rooms are not guests. */
+  addGuests?: string[];
+  removeGuests?: string[];
+}
+export interface RsvpOptions { ifMatch?: string; comment?: string }
 export interface ManageEventOptions { ifMatch: string; notifyGuests?: boolean }
 type CalendarEvents = { [Type in CalendarType]: CalendarNotification<Type> } & {
   "connection.ready": { type: "connection.ready" };
@@ -205,13 +218,14 @@ function openDefault(url: string) {
   });
 }
 
+const optionalText = (value: unknown) => value === undefined || typeof value === "string";
+
 function retryable(error: CalendarError) {
   return error.code === "NETWORK_ERROR" || error.code === "HANDLER_FAILED" || error.code === "READER_BUSY" ||
     error.code === "RATE_LIMITED" || (error.status !== undefined && error.status >= 500);
 }
 
 function terminal(error: CalendarError): AnyEvent {
-  if (error.code === "CURSOR_EXPIRED") return { type: "connection.gap", reason: "cursor_expired", error };
   if (error.code === "AUTH_REQUIRED") return { type: "auth.required", error };
   return { type: "connection.error", error };
 }
@@ -284,7 +298,7 @@ export class CalendarClient {
     get: (ref: EventRef) => this.getEvent(ref),
     list: (query: EventQuery) => this.listEvents(query),
     listInvitations: (query?: InvitationQuery) => this.listInvitations(query),
-    rsvp: (ref: EventRef, status: Rsvp, options?: { ifMatch?: string }) => this.rsvp(ref, status, options?.ifMatch),
+    rsvp: (ref: EventRef, status: Rsvp, options?: RsvpOptions) => this.rsvp(ref, status, options?.ifMatch, options?.comment),
   };
 
   /** The Google Workspace room directory. Requires the `rooms.read` capability. */
@@ -409,10 +423,10 @@ export class CalendarClient {
     return event;
   }
 
-  private async rsvp(ref: EventRef, status: Rsvp, ifMatch?: string) {
-    validateRsvp(ref, status, ifMatch);
+  private async rsvp(ref: EventRef, status: Rsvp, ifMatch?: string, comment?: string) {
+    validateRsvp(ref, status, ifMatch, comment);
     const path = `${this.path}/calendars/${encodeURIComponent(ref.calendarId)}/events/${encodeURIComponent(ref.eventId)}/rsvp`;
-    const event = decodeEvent(await this.call(path, { method: "PUT", body: { status }, ifMatch }));
+    const event = decodeEvent(await this.call(path, { method: "PUT", body: { status, comment }, ifMatch }));
     requireValid(event.ref.calendarId === ref.calendarId && event.ref.eventId === ref.eventId);
     return event;
   }
@@ -425,6 +439,8 @@ export class CalendarClient {
         input.guests.every(email => typeof email === "string"))) &&
       (input.rooms === undefined || (Array.isArray(input.rooms) && input.rooms.length <= 4 &&
         input.rooms.every(email => typeof email === "string"))) &&
+      optionalText(input.description) && optionalText(input.location) &&
+      (input.conference === undefined || input.conference === "meet") &&
       (options.notifyGuests === undefined || typeof options.notifyGuests === "boolean") &&
       (!input.guests?.length || options.notifyGuests !== undefined), "INVALID_ARGUMENT");
     const path = `${this.path}/calendars/${encodeURIComponent(calendarId)}/events`;
@@ -436,11 +452,17 @@ export class CalendarClient {
   }
 
   private async updateEvent(ref: EventRef, patch: UpdateEventPatch, options: ManageEventOptions) {
-    requireValid(patch && (patch.title !== undefined || patch.start !== undefined || patch.end !== undefined) &&
+    const guestList = (value: unknown) => value === undefined ||
+      (Array.isArray(value) && value.length <= 12 && value.every(email => typeof email === "string"));
+    requireValid(patch && Object.values(patch).some(value => value !== undefined) &&
       (patch.title === undefined || typeof patch.title === "string") &&
       ((patch.start === undefined && patch.end === undefined) ||
-        (typeof patch.start === "string" && typeof patch.end === "string")), "INVALID_ARGUMENT");
-    return this.manageEvent(ref, options, patch);
+        (typeof patch.start === "string" && typeof patch.end === "string")) &&
+      optionalText(patch.description) && optionalText(patch.location) &&
+      guestList(patch.addGuests) && guestList(patch.removeGuests) &&
+      (!(patch.addGuests?.length || patch.removeGuests?.length) || options?.notifyGuests !== undefined), "INVALID_ARGUMENT");
+    const { title, start, end, description, location, addGuests, removeGuests } = patch;
+    return this.manageEvent(ref, options, { title, start, end, description, location, addGuests, removeGuests });
   }
 
   private async manageEvent(ref: EventRef, options: ManageEventOptions, patch?: UpdateEventPatch) {
@@ -553,7 +575,20 @@ export class CalendarClient {
           }
         } catch (cause) {
           if (signal.aborted) break;
-          const error = cause instanceof CalendarError ? cause : new CalendarError("INVALID_RESPONSE");
+          let error = cause instanceof CalendarError ? cause : new CalendarError("INVALID_RESPONSE");
+          if (error.code === "CURSOR_EXPIRED") {
+            // Reset only after the gap handlers succeed, so a crash in between reports the gap again.
+            try {
+              await this.emit({ type: "connection.gap", reason: "cursor_expired", error }, run, true);
+              if (run.abandoned || signal.aborted) break;
+              requireValid(await this.call(this.reader + "/reset", { method: "POST", signal: run.ack.signal }) === undefined);
+              attempt = 0;
+              continue;
+            } catch (failure) {
+              if (signal.aborted) break;
+              error = failure instanceof CalendarError ? failure : new CalendarError("INVALID_RESPONSE");
+            }
+          }
           if (!retryable(error)) {
             if (!ready) run.reject(error);
             await this.emit(terminal(error), run, false);

@@ -16,8 +16,10 @@ export const watchTtl = 86400;
 export const responses = ["accepted", "tentative", "declined"] as const;
 export type Rsvp = typeof responses[number];
 export type CreateEvent = { title: string; start: string; end: string; showAs: "busy" | "free";
-  invitation?: { guests: string[]; notify: boolean }; rooms?: string[] };
-export type UpdateEvent = { title?: string; time?: { start: string; end: string } };
+  invitation?: { guests: string[]; notify: boolean }; rooms?: string[];
+  description?: string; location?: string; conference?: "meet" };
+export type UpdateEvent = { title?: string; time?: { start: string; end: string }; description?: string;
+  location?: string; guests?: { add: string[]; remove: string[] } };
 type ResponseStatus = Rsvp | "needsAction";
 export type EventTime = { date: string; timeZone?: string } | { dateTime: string; timeZone?: string };
 export interface EventRef { calendarId: string; eventId: string }
@@ -38,7 +40,7 @@ export interface CalendarEvent {
   attendeeCount?: number;
 }
 export interface Attendee {
-  email: string; displayName?: string; responseStatus: ResponseStatus;
+  email: string; displayName?: string; responseStatus: ResponseStatus; comment?: string;
   optional?: true; self?: true; resource?: true; organizer?: true;
 }
 export interface EntryPoint { type: string; uri: string; label?: string }
@@ -133,6 +135,34 @@ function writeTitle(title: unknown) {
   return title;
 }
 
+/** Free text: well-formed, without control characters other than tab and line breaks where `multiline`. */
+function writeText(value: unknown, max: number, multiline: boolean) {
+  if (typeof value !== "string" || value.length > max || !value.isWellFormed() ||
+      (multiline ? /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/ : /[\x00-\x1f\x7f]/).test(value)) {
+    throw new ApiError("INVALID_ARGUMENT");
+  }
+  return value;
+}
+
+/** Description and location of a create or update. On create an empty value is the same as none. */
+function writeDetails(input: Record<string, unknown>, omitEmpty: boolean) {
+  const result: { description?: string; location?: string } = {};
+  if (input.description !== undefined) result.description = writeText(input.description, 8192, true);
+  if (input.location !== undefined) result.location = writeText(input.location, 1024, false);
+  if (omitEmpty) {
+    if (result.description === "") delete result.description;
+    if (result.location === "") delete result.location;
+  }
+  return result;
+}
+
+const roomEmail = (email: string) => email.toLowerCase().endsWith("@resource.calendar.google.com");
+
+/** A comment sent with an RSVP. */
+export function rsvpComment(value: unknown) {
+  return value === undefined ? undefined : writeText(value, 1024, true);
+}
+
 function writeRange(input: Record<string, unknown>) {
   const start = writeTime(input.start);
   const end = writeTime(input.end);
@@ -147,11 +177,13 @@ export function createInput(input: Record<string, unknown>): CreateEvent {
   const guests = guestEmails(input.guests);
   if (guests.length && notify === undefined) throw new ApiError("INVALID_ARGUMENT");
   const rooms = guestEmails(input.rooms, 4);
-  if (rooms.some(room => !room.endsWith("@resource.calendar.google.com"))) throw new ApiError("INVALID_ARGUMENT");
-  // Preserve the fingerprint of previously created events without guests or rooms.
+  if (rooms.some(room => !roomEmail(room)) || guests.some(roomEmail)) throw new ApiError("INVALID_ARGUMENT");
+  if (input.conference !== undefined && input.conference !== "meet") throw new ApiError("INVALID_ARGUMENT");
+  // Optional fields join the fingerprint only when set, which preserves the fingerprint of earlier creates.
   return { title: writeTitle(input.title), ...writeRange(input), showAs,
     ...(guests.length && notify !== undefined ? { invitation: { guests, notify } } : {}),
-    ...(rooms.length ? { rooms } : {}) };
+    ...(rooms.length ? { rooms } : {}), ...writeDetails(input, true),
+    ...(input.conference === "meet" ? { conference: "meet" as const } : {}) };
 }
 
 export function freeBusyInput(input: Record<string, unknown>): FreeBusyQuery {
@@ -188,13 +220,20 @@ export function guestNotification(value: unknown) {
 }
 
 export function updateInput(input: Record<string, unknown>): UpdateEvent {
-  if (input.title === undefined && input.start === undefined && input.end === undefined) {
+  const add = guestEmails(input.addGuests);
+  const remove = guestEmails(input.removeGuests);
+  const removed = new Set(remove.map(email => email.toLowerCase()));
+  if ([...add, ...remove].some(roomEmail) || add.some(email => removed.has(email.toLowerCase()))) {
     throw new ApiError("INVALID_ARGUMENT");
   }
-  return {
+  const result: UpdateEvent = {
     ...(input.title === undefined ? {} : { title: writeTitle(input.title) }),
     ...(input.start === undefined && input.end === undefined ? {} : { time: writeRange(input) }),
+    ...writeDetails(input, false),
+    ...(add.length || remove.length ? { guests: { add, remove } } : {}),
   };
+  if (!Object.keys(result).length) throw new ApiError("INVALID_ARGUMENT");
+  return result;
 }
 
 function eventTime(value: unknown): EventTime | undefined {
@@ -280,6 +319,7 @@ function attendee(value: unknown): Attendee | undefined {
   const result: Attendee = { email: input.email,
     responseStatus: responseStatus(input.responseStatus) ? input.responseStatus : "needsAction" };
   if (text(input.displayName, 1024)) result.displayName = cleanText(input.displayName);
+  if (text(input.comment, 8192)) result.comment = cleanText(input.comment);
   for (const flag of ["optional", "self", "resource", "organizer"] as const) {
     if (input[flag] === true) result[flag] = true;
   }
@@ -302,7 +342,7 @@ function conference(value: unknown) {
 
 /** Requested from Google for reads that return the full event. */
 const detailFields = "id,status,etag,summary,location,start,end,recurringEventId,originalStartTime,organizer," +
-  "creator,attendees(email,displayName,responseStatus,optional,self,resource,organizer),attendeesOmitted," +
+  "creator,attendees(email,displayName,responseStatus,comment,optional,self,resource,organizer),attendeesOmitted," +
   "description,htmlLink,hangoutLink,conferenceData(conferenceSolution(name),entryPoints(entryPointType,uri,label))," +
   "attachments(fileUrl,title,mimeType),eventType,transparency";
 
@@ -361,6 +401,26 @@ export function classify(before: CalendarEvent | undefined, after: Observed): Pa
   if (!changedFields.length) return;
   return { ...common, type: changedFields.length === 1 && changedFields[0] === "myResponse"
     ? "event.rsvp_changed" : "event.updated", changedFields };
+}
+
+/** A guest the notification policy applies to: neither a room nor the linked organizer. */
+const guest = (attendee: Record<string, unknown>) =>
+  attendee.resource !== true && (attendee.self !== true || attendee.organizer !== true);
+
+/** Google replaces the attendee list on patch, so every kept attendee is sent back with its reply. */
+function writableAttendee(attendee: Record<string, unknown>) {
+  const fields = ["email", "displayName", "optional", "resource", "responseStatus", "comment", "additionalGuests"];
+  return Object.fromEntries(fields.filter(field => attendee[field] !== undefined).map(field => [field, attendee[field]]));
+}
+
+/** Adds guests not yet listed and removes listed ones. Rooms and the organizer stay as they are. */
+function editGuests(current: Record<string, unknown>[], change: { add: string[]; remove: string[] }, calendar: string) {
+  const key = (value: unknown) => typeof value === "string" ? value.toLowerCase() : "";
+  if (change.add.some(email => key(email) === key(calendar))) throw new ApiError("INVALID_ARGUMENT");
+  const removed = new Set(change.remove.map(key));
+  const kept = current.filter(attendee => !(guest(attendee) && removed.has(key(attendee.email))));
+  const listed = new Set(kept.map(attendee => key(attendee.email)));
+  return [...kept, ...change.add.filter(email => !listed.has(key(email))).map(email => ({ email }))];
 }
 
 export class Google {
@@ -585,11 +645,19 @@ export class Google {
     }
     try {
       const invite = input.invitation;
-      const created = await this.calendar(access, path + (invite ? `?sendUpdates=${invite.notify ? "all" : "none"}` : ""), "POST", {
+      const params = new URLSearchParams();
+      if (invite) params.set("sendUpdates", invite.notify ? "all" : "none");
+      if (input.conference) params.set("conferenceDataVersion", "1");
+      const created = await this.calendar(access, path + (params.size ? "?" + params : ""), "POST", {
         id, summary: input.title, start: { dateTime: input.start }, end: { dateTime: input.end },
         transparency: input.showAs === "free" ? "transparent" : "opaque",
         reminders: { useDefault: false },
         extendedProperties: { private: { gabrielCreate: marker } },
+        ...(input.description !== undefined && { description: input.description }),
+        ...(input.location !== undefined && { location: input.location }),
+        // The event ID doubles as the request ID, so a retried insert asks for the same meeting.
+        ...(input.conference && { conferenceData: { createRequest: {
+          requestId: id, conferenceSolutionKey: { type: "hangoutsMeet" } } } }),
         ...((invite || input.rooms) && { attendees: [
           ...(invite?.guests ?? []).map(email => ({ email })),
           ...(input.rooms ?? []).map(email => ({ email, resource: true })),
@@ -687,7 +755,7 @@ export class Google {
     }));
   }
 
-  async rsvp(access: string, calendar: string, id: string, status: Rsvp, ifMatch?: string) {
+  async rsvp(access: string, calendar: string, id: string, status: Rsvp, ifMatch?: string, comment?: string) {
     const path = `/calendars/${encoded(calendar)}/events/${encoded(id)}`;
     const current = record(await this.calendar(access, path));
     const self = current && selfAttendee(current);
@@ -700,7 +768,8 @@ export class Google {
     let confirmed: unknown;
     try {
       confirmed = await this.calendar(access, path + "?sendUpdates=none", "PATCH", {
-        attendeesOmitted: true, attendees: [{ email: self.email, responseStatus: status }],
+        attendeesOmitted: true,
+        attendees: [{ email: self.email, responseStatus: status, ...(comment !== undefined && { comment }) }],
       }, current.etag);
     } catch (error) {
       if (error instanceof GoogleError && error.status >= 500) throw new ApiError("OUTCOME_UNKNOWN");
@@ -733,12 +802,11 @@ export class Google {
     }
     if (!event.version) throw malformed();
     if (event.version !== version) throw new ApiError("VERSION_CONFLICT");
-    // Rooms follow the event without a guest notification policy.
-    const hasGuests = Array.isArray(attendees) && attendees.some(value => {
-      const attendee = record(value)!;
-      return attendee.resource !== true && (attendee.self !== true || attendee.organizer !== true);
-    });
     const { notify, patch } = options;
+    const before = (Array.isArray(attendees) ? attendees : []).map(value => record(value)!);
+    const after = patch?.guests ? editGuests(before, patch.guests, calendar) : before;
+    // Rooms follow the event without a guest notification policy.
+    const hasGuests = [before, after].some(list => list.some(guest));
     if (hasGuests && notify === undefined) throw new ApiError("INVALID_ARGUMENT");
     const writePath = path + (hasGuests && notify ? "?sendUpdates=all" : "?sendUpdates=none");
     try {
@@ -749,6 +817,9 @@ export class Google {
       const changed = await this.calendar(access, writePath, "PATCH", {
         ...(patch.title === undefined ? {} : { summary: patch.title }),
         ...(patch.time && { start: { dateTime: patch.time.start }, end: { dateTime: patch.time.end } }),
+        ...(patch.description !== undefined && { description: patch.description }),
+        ...(patch.location !== undefined && { location: patch.location }),
+        ...(patch.guests && { attendees: after.map(writableAttendee) }),
       }, version);
       const googleConfirmedAt = Date.now();
       const result = observe(calendar, changed).event;

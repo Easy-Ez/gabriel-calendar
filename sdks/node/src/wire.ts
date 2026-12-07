@@ -23,6 +23,8 @@ export interface CalendarEvent {
 }
 export interface Attendee {
   email: string; displayName?: string; responseStatus: ResponseStatus;
+  /** The note the attendee sent with the response. */
+  comment?: string;
   optional?: true; self?: true; resource?: true; organizer?: true;
 }
 export interface ConferenceEntryPoint { type: string; uri: string; label?: string }
@@ -73,6 +75,19 @@ export interface FreeBusyError { domain: string; reason: string }
 export interface CalendarBusy { busy: BusyPeriod[]; errors?: FreeBusyError[] }
 export interface FreeBusyResult { timeMin: string; timeMax: string; calendars: Record<string, CalendarBusy> }
 export type Notification = CalendarNotification | ProviderGap;
+
+const retryableCodes = new Set([
+  "NETWORK_ERROR", "NETWORK_TIMEOUT", "PROVIDER_UNAVAILABLE", "INTERNAL", "RATE_LIMITED", "SYNC_PENDING", "CONNECTION_BUSY",
+]);
+
+/**
+ * Whether the same call can succeed later. Wait `retryAfter` seconds when it is set, otherwise back off exponentially.
+ * Repeated writes stay safe: a create with the same idempotency key, an update or cancellation with the same `ifMatch`.
+ * `OUTCOME_UNKNOWN` is not retryable as is: repeat a create with the same key, and read the event before other writes.
+ */
+export function isRetryable(error: unknown): boolean {
+  return error instanceof CalendarError && retryableCodes.has(error.code);
+}
 
 export class CalendarError extends Error {
   constructor(readonly code: string, readonly status?: number, readonly requestId?: string, readonly retryAfter?: number,
@@ -165,6 +180,7 @@ export function decodeEventDetails(value: unknown): EventDetails {
     const attendee = object(entry);
     return optionalString(attendee.email, 512) && attendee.email !== undefined &&
       responseStatuses.includes(attendee.responseStatus as string) && optionalString(attendee.displayName, 8192) &&
+      optionalString(attendee.comment, 8192) &&
       ["optional", "self", "resource", "organizer"].every(flag => optionalTrue(attendee[flag]));
   })));
   requireValid(optionalTrue(item.attendeesOmitted) && (item.description === undefined || typeof item.description === "string") &&
@@ -242,9 +258,10 @@ export function decodeNotification(value: unknown, connectionId?: string): Notif
   return item as unknown as Notification;
 }
 
-export function validateRsvp(ref: EventRef, status: Rsvp, ifMatch?: string) {
+export function validateRsvp(ref: EventRef, status: Rsvp, ifMatch?: string, comment?: string) {
   requireValid(ref && matches(ref.calendarId, calendarPattern) && matches(ref.eventId, eventPattern) &&
-    rsvpStatuses.includes(status) && (ifMatch === undefined || matches(ifMatch, version)), "INVALID_ARGUMENT");
+    rsvpStatuses.includes(status) && (ifMatch === undefined || matches(ifMatch, version)) &&
+    (comment === undefined || (typeof comment === "string" && comment.length <= 1024)), "INVALID_ARGUMENT");
 }
 
 export function validateManagement(ref: EventRef, ifMatch: unknown) {

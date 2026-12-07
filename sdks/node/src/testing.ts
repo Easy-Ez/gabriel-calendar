@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { CalendarFeature, ClientOptions } from "./index.js";
 import type {
-  Building, CalendarEvent, CalendarType, EventDetails, FreeBusyQuery, FreeBusyResult, Notification, Room,
+  Attendee, Building, CalendarEvent, CalendarType, EventDetails, FreeBusyQuery, FreeBusyResult, Notification, Room,
 } from "./wire.js";
 
 const statuses: Record<string, number> = {
@@ -19,7 +19,7 @@ const consentUrl = "https://consent.example.invalid/authorize";
 
 export type FakeOperation = "connect" | "status" | "authorizeFeatures" | "events.list" | "events.get" |
   "events.listInvitations" | "events.create" | "events.update" | "events.cancel" | "events.rsvp" | "rooms.list" |
-  "rooms.listBuildings" | "freebusy.query" | "stream" | "ack";
+  "rooms.listBuildings" | "freebusy.query" | "stream" | "ack" | "reset";
 /** An error the fake returns in the service's error envelope. The HTTP status defaults to the code's status. */
 export interface FakeError { code: string; status?: number; retryAfter?: number; missingScopes?: string[] }
 export type FakeEventInput = Partial<Omit<EventDetails, "ref">> & { ref: { eventId: string; calendarId?: string } };
@@ -42,6 +42,15 @@ export interface FakeCalendarOptions {
 
 class Failure extends Error {
   constructor(readonly error: FakeError) { super(error.code); }
+}
+
+const optionalText = (value: unknown) => value === undefined || typeof value === "string";
+const room = (email: string) => email.toLowerCase().endsWith("@resource.calendar.google.com");
+
+function emails(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some(email => typeof email !== "string" || !email.includes("@"))) fail("INVALID_ARGUMENT");
+  return value as string[];
 }
 
 const fail = (code: string, extra: Omit<FakeError, "code"> = {}): never => { throw new Failure({ code, ...extra }); };
@@ -90,6 +99,7 @@ export class FakeCalendarService {
   private readonly sessions = new Map<string, { credential: string; features: CalendarFeature[] }>();
   private readonly options: FakeCalendarOptions;
   private reader?: Reader;
+  private expired = false;
   private checkpoint = 0;
   private sequence = 0;
   private created = 0;
@@ -155,6 +165,15 @@ export class FakeCalendarService {
   /** Makes the next `times` requests of an operation fail. A failing `stream` fails before it opens. */
   failNext(operation: FakeOperation, error: FakeError, times = 1) {
     for (let i = 0; i < times; i++) this.failures.push({ operation, error });
+  }
+
+  /**
+   * Simulates retention overtaking the consumer: the stream and acknowledgements return `CURSOR_EXPIRED` until the
+   * client resets its cursor, which skips every pending notification.
+   */
+  expireCursor() {
+    this.expired = true;
+    this.closeStream({ code: "CURSOR_EXPIRED" });
   }
 
   /** Closes the open stream, optionally sending an error event first, as the service does before it disconnects. */
@@ -252,6 +271,12 @@ export class FakeCalendarService {
         return { operation: "stream", credential: consumer, run: (_, request) => this.stream(request) };
       }
       if (parts[5] === "ack" && method === "POST") return { operation: "ack", credential: consumer, run: body => this.ack(body) };
+      if (parts[5] === "reset" && method === "POST") {
+        return { operation: "reset", credential: consumer, run: () => {
+          if (this.expired) [this.expired, this.checkpoint] = [false, this.sequence];
+          return new Response(null, { status: 204 });
+        } };
+      }
     }
     if (parts[3] === "calendars" && parts[5] === "events") {
       const calendar = parts[4]!;
@@ -317,6 +342,7 @@ export class FakeCalendarService {
   }
 
   private stream(request: Request) {
+    if (this.expired) fail("CURSOR_EXPIRED");
     if (this.reader) fail("READER_BUSY", { retryAfter: 1 });
     let reader: Reader;
     const body = new ReadableStream<Uint8Array>({
@@ -337,6 +363,7 @@ export class FakeCalendarService {
   }
 
   private ack(body: Record<string, unknown>) {
+    if (this.expired) fail("CURSOR_EXPIRED");
     const notice = this.notices.find(item => item.cursor === body.cursor) ?? fail("INVALID_ARGUMENT");
     const seq = Number(notice.cursor.split(".")[0]);
     for (const item of this.notices) {
@@ -396,21 +423,26 @@ export class FakeCalendarService {
       if (previous.body !== fingerprint) fail("IDEMPOTENCY_CONFLICT");
       return json(snapshot(this.events.get(previous.eventId) ?? fail("NOT_FOUND")), 201);
     }
-    const { title, showAs = "busy", notifyGuests } = body;
-    const guests = (body.guests ?? []) as string[];
-    const rooms = (body.rooms ?? []) as string[];
+    const { title, showAs = "busy", notifyGuests, description, location, conference } = body;
+    const guests = emails(body.guests);
+    const rooms = emails(body.rooms);
     if (typeof title !== "string" || !title.trim() || (showAs !== "busy" && showAs !== "free") ||
-        !Array.isArray(guests) || !Array.isArray(rooms) || (guests.length && typeof notifyGuests !== "boolean")) {
+        guests.some(room) || !rooms.every(room) || (guests.length && typeof notifyGuests !== "boolean") ||
+        !optionalText(description) || !optionalText(location) || (conference !== undefined && conference !== "meet")) {
       fail("INVALID_ARGUMENT");
     }
     const start = dateTime(body.start);
     const end = dateTime(body.end);
     if (end <= start) fail("INVALID_ARGUMENT");
-    const event = this.putEvent({ ref: { eventId: `fake${this.created + 1}` }, title: title as string,
+    const eventId = `fake${this.created + 1}`;
+    const meet = `https://meet.example.invalid/${eventId}`;
+    const event = this.putEvent({ ref: { eventId }, title: title as string,
       start: { dateTime: start }, end: { dateTime: end }, organizer: { email: this.calendarId, self: true },
       creator: { email: this.calendarId, self: true }, transparency: showAs === "free" ? "transparent" : "opaque",
       attendees: [...guests.map(email => ({ email, responseStatus: "needsAction" as const })),
-        ...rooms.map(email => ({ email, responseStatus: "needsAction" as const, resource: true as const }))] });
+        ...rooms.map(email => ({ email, responseStatus: "needsAction" as const, resource: true as const }))],
+      ...(description ? { description: description as string } : {}), ...(location ? { location: location as string } : {}),
+      ...(conference ? { hangoutLink: meet, conference: { name: "Google Meet", entryPoints: [{ type: "video", uri: meet }] } } : {}) });
     this.creates.set(key!, { body: fingerprint, eventId: event.ref.eventId });
     this.echo("event.created", event, ["status", "title", "start", "end"]);
     return json(snapshot(event), 201);
@@ -428,17 +460,38 @@ export class FakeCalendarService {
     if (!version) fail("INVALID_ARGUMENT");
     if (event.organizer?.self !== true) fail("FORBIDDEN");
     if (version !== event.version) fail("VERSION_CONFLICT");
-    const guests = (event.attendees ?? []).some(attendee => !attendee.resource && !(attendee.self && attendee.organizer));
+    const isGuest = (attendee: Attendee) => !attendee.resource && !(attendee.self && attendee.organizer);
+    const before = event.attendees ?? [];
+    const add = emails(body.addGuests);
+    const remove = new Set(emails(body.removeGuests).map(email => email.toLowerCase()));
+    if ([...add, ...remove].some(room) || add.some(email => remove.has(email.toLowerCase()) ||
+        email.toLowerCase() === this.calendarId.toLowerCase())) fail("INVALID_ARGUMENT");
+    const kept = before.filter(attendee => !(isGuest(attendee) && remove.has(attendee.email.toLowerCase())));
+    const after: Attendee[] = [...kept, ...add.filter(email => !kept.some(attendee => attendee.email.toLowerCase() === email.toLowerCase()))
+      .map(email => ({ email, responseStatus: "needsAction" as const }))];
     if (body.notifyGuests !== undefined && typeof body.notifyGuests !== "boolean") fail("INVALID_ARGUMENT");
-    if (guests && body.notifyGuests === undefined) fail("INVALID_ARGUMENT");
+    if ([before, after].some(list => list.some(isGuest)) && body.notifyGuests === undefined) fail("INVALID_ARGUMENT");
     if (!update) {
       const removed = { ...event, status: "cancelled" as const };
       this.events.set(id, removed);
       this.echo("event.cancelled", { ref: event.ref, status: "cancelled" }, ["status"]);
       return json({ ref: event.ref, status: "cancelled" });
     }
-    const changed: EventDetails = { ...event, version: this.nextVersion() };
+    const fields = ["title", "start", "end", "description", "location", "addGuests", "removeGuests"];
+    if (!fields.some(field => body[field] !== undefined) || !optionalText(body.description) || !optionalText(body.location)) {
+      fail("INVALID_ARGUMENT");
+    }
+    const changed: EventDetails = { ...event, version: this.nextVersion(), attendees: after,
+      attendeeCount: after.filter(attendee => !attendee.resource).length };
     const changedFields: string[] = [];
+    for (const field of ["description", "location"] as const) {
+      const value = body[field] as string | undefined;
+      if (value === undefined) continue;
+      if (value) changed[field] = value;
+      else delete changed[field];
+      // The description is not a tracked field, so changing only the description sends no notification.
+      if (field === "location" && value !== (event.location ?? "")) changedFields.push(field);
+    }
     if (body.title !== undefined) {
       if (typeof body.title !== "string" || !body.title.trim()) fail("INVALID_ARGUMENT");
       changed.title = body.title as string;
@@ -452,20 +505,22 @@ export class FakeCalendarService {
       changed.end = { dateTime: end };
       changedFields.push("start", "end");
     }
-    if (!changedFields.length) fail("INVALID_ARGUMENT");
     this.events.set(id, changed);
-    this.echo("event.updated", changed, changedFields);
+    if (changedFields.length) this.echo("event.updated", changed, changedFields);
     return json(snapshot(changed));
   }
 
   private rsvp(id: string, body: Record<string, unknown>, request: Request) {
     const { event, version } = this.writable(id, request);
-    const { status } = body;
-    if (status !== "accepted" && status !== "tentative" && status !== "declined") return fail("INVALID_ARGUMENT");
+    const { status, comment } = body;
+    if ((status !== "accepted" && status !== "tentative" && status !== "declined") || !optionalText(comment)) {
+      return fail("INVALID_ARGUMENT");
+    }
     if (event.organizer?.self === true || event.myResponse === undefined) fail("FORBIDDEN");
     if (version && version !== event.version) fail("VERSION_CONFLICT");
     const changed: EventDetails = { ...event, version: this.nextVersion(), myResponse: status,
-      attendees: (event.attendees ?? []).map(attendee => attendee.self ? { ...attendee, responseStatus: status } : attendee) };
+      attendees: (event.attendees ?? []).map(attendee => attendee.self
+        ? { ...attendee, responseStatus: status, ...(comment === undefined ? {} : { comment: comment as string }) } : attendee) };
     this.events.set(id, changed);
     if (event.myResponse !== status) this.echo("event.rsvp_changed", changed, ["myResponse"]);
     return json(snapshot(changed));

@@ -71,15 +71,16 @@ SDK v0.5 needs a service with migration 014 for new authorizations. Saved consum
 | List pending invitations | `await client.events.listInvitations({ calendarId, pageCursor, limit })` |
 | List events in a time range | `await client.events.list({ timeMin, timeMax, q, pageCursor, limit })` |
 | Read an event with its guests, description and links | `await client.events.get(ref)` |
-| Reply to an invitation | `await client.events.rsvp(ref, status, { ifMatch })` |
-| Create an event | `await client.events.create("primary", input, { idempotencyKey, notifyGuests })` |
-| Update or cancel | `await client.events.update(ref, patch, { ifMatch, notifyGuests })` or `await client.events.cancel(ref, { ifMatch, notifyGuests })` |
+| Reply to an invitation, optionally with a note | `await client.events.rsvp(ref, status, { ifMatch, comment })` |
+| Create an event with a description, location or Google Meet | `await client.events.create("primary", { title, start, end, description, location, conference: "meet" }, { idempotencyKey, notifyGuests })` |
+| Update, invite or remove guests, or cancel | `await client.events.update(ref, { title, start, end, description, location, addGuests, removeGuests }, { ifMatch, notifyGuests })` or `await client.events.cancel(ref, { ifMatch, notifyGuests })` |
+| Decide whether to retry a failed call | `isRetryable(error)` |
 | List rooms and buildings | `await client.rooms.list()` and `await client.rooms.listBuildings()` |
 | Query free/busy | `await client.freebusy.query({ timeMin, timeMax, calendars })` |
 
 Register handlers for `invitation.received`, `event.created`, `event.updated`, `event.cancelled`, or `event.rsvp_changed`. RSVP accepts `accepted`, `tentative`, or `declined`. Use the `ref` and current `version` from the event snapshot when updating or cancelling. Guest replies and room booking responses change the version without a notification: after `VERSION_CONFLICT`, read the latest version with `events.get(ref)`.
 
-The consumer grant supports writing to the linked primary calendar. Set `notifyGuests` explicitly to `true` or `false` when creating, updating or cancelling an event with guests.
+The consumer grant supports writing to the linked primary calendar. Set `notifyGuests` explicitly to `true` or `false` when creating, updating or cancelling an event with guests, and when adding or removing guests. Rooms are not guests.
 
 For example, reschedule an event you organize and ask Google to notify the guests. Use `false` to skip the notification request.
 
@@ -90,6 +91,20 @@ await client.events.update(
   { ifMatch: event.version, notifyGuests: true },
 );
 ```
+
+A Google Meet link is created with the event; read it with `events.get(ref)`:
+
+```js
+const meeting = await client.events.create("primary", {
+  title: "Design review", start: "2030-01-03T15:00:00+08:00", end: "2030-01-03T15:30:00+08:00",
+  description: "Agenda:\n- open questions", conference: "meet",
+}, { idempotencyKey: "design-review-2030-01-03" });
+const { hangoutLink } = await client.events.get(meeting.ref);
+```
+
+`isRetryable(error)` is `true` for `NETWORK_ERROR`, `NETWORK_TIMEOUT`, `PROVIDER_UNAVAILABLE`, `INTERNAL`, `RATE_LIMITED`, `SYNC_PENDING` and `CONNECTION_BUSY`. Wait `error.retryAfter` seconds when it is set, otherwise back off. Repeat a create with the same `idempotencyKey`, and an update or cancel with the same `ifMatch`. After `OUTCOME_UNKNOWN`, read the event before repeating an update.
+
+If the listener stays offline longer than the service keeps notifications (7 days by default), it emits `connection.gap` with reason `cursor_expired`, then moves past the missed notifications and keeps listening. Query the current state in that handler.
 
 Rooms and free/busy need extra Google permissions that the user can decline on the consent screen. Without the permission the call throws `CalendarError` with code `INSUFFICIENT_SCOPE` and the scope to request in `missingScopes`; reconnect the same account to grant it.
 
@@ -127,6 +142,6 @@ fake.failNext("ack", { code: "PROVIDER_UNAVAILABLE" });
 // After the handler runs, fake.acknowledged includes notice.notificationId.
 ```
 
-Writes through the client queue a notification with `origin: "this_consumer"`, as the service does after its next sync. Pass `fetch` in `ClientOptions` to use any other HTTP layer.
+Writes through the client queue a notification with `origin: "this_consumer"`, as the service does after its next sync. `fake.expireCursor()` simulates a consumer that stayed offline past retention. Pass `fetch` in `ClientOptions` to use any other HTTP layer.
 
 [SDK method reference](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-surface) · [Client examples](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-examples) · [Service operator setup](https://github.com/Easy-Ez/gabriel-calendar/blob/main/docs/zh-CN/testing.md)
