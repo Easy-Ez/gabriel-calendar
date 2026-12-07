@@ -67,9 +67,9 @@ node dist/service/src/main.js reset-admin-password
 
 ### 写入范围与升级
 
-同一个 consumer 可以收通知、回复自己的邀请、创建单次会议（可带会议室），以及改期或取消自己组织的单次会议，并在授权了对应范围时读取会议室目录、查询忙闲。创建、改期和取消带来宾的会议时，调用方须显式传 `notifyGuests` / `notify_guests`。例如，把自己组织的会议改到下午三点时，传 `true` 请求 Google 通知来宾，传 `false` 请求 Google 跳过通知。
+同一个 consumer 可以收通知、回复自己的邀请（可附留言）、创建单次会议（可带会议室、描述、地点和 Meet 链接），以及修改或取消自己组织的单次会议，并在授权了对应范围时读取会议室目录、查询忙闲。修改包括改期，改描述和地点，以及增删来宾。创建、改期、取消带来宾的会议或增删来宾时，调用方须显式传 `notifyGuests` / `notify_guests`。例如，把自己组织的会议改到下午三点时，传 `true` 请求 Google 通知来宾，传 `false` 请求 Google 跳过通知。这些功能使用已有的 `calendar.events.owned` 权限，不需要用户重新授权。
 
-使用 SDK 0.5.0 的新连接或补授权前，先部署新版服务端并运行数据库迁移至 `014_selective_oauth`。迁移保留已有日历连接、有效 consumer grant 和投递进度。已有连接可用 `authorizeFeatures()` / `authorize_features()` 请求缺少的可选权限，用户需要在 Google 同意页选择原连接绑定的账号。对于已失去有效 Google 授权的连接，可按原接入流程为同一个账号重新授权。[HTTP 契约](../../spec/api.md#http-endpoints)
+使用 SDK 0.6.0 前，先部署新版服务端：数据库迁移至 `015_write_origin`，并提供游标重置接口。SDK 0.6.0 在收到 `CURSOR_EXPIRED` 后调用该接口，同一个 grant 即可继续收通知。使用 SDK 0.5.0 的新连接或补授权前，先部署新版服务端并运行数据库迁移至 `014_selective_oauth`。迁移保留已有日历连接、有效 consumer grant 和投递进度。已有连接可用 `authorizeFeatures()` / `authorize_features()` 请求缺少的可选权限，用户需要在 Google 同意页选择原连接绑定的账号。对于已失去有效 Google 授权的连接，可按原接入流程为同一个账号重新授权。[HTTP 契约](../../spec/api.md#http-endpoints)
 
 仍在使用早期逐人凭据的连接若要改用共享码，先在管理页解除旧绑定，再用同一个 Google 账号授权。部署可移除旧的逐人项目凭据配置。
 
