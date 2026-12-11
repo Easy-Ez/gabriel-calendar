@@ -208,6 +208,32 @@ test("event list pages and full event details", { timeout: 3000 }, async t => {
   assert.deepEqual(await client.events.get(fixture.eventDetails[0].ref), fixture.eventDetails[0]);
 });
 
+test("recurring series rule, instances and one answer for the whole series", { timeout: 3000 }, async t => {
+  const { connectionId, consumerId } = fixture;
+  const { baseUrl, grant } = await harness(t, fixture.seriesSteps);
+  const client = new CalendarClient({ baseUrl, connectionId, consumerId, getCredential: () => grant });
+  const series = fixture.seriesDetails;
+  const read = await client.events.get(series.ref);
+  assert.deepEqual(read, series);
+  assert.deepEqual(read.recurrence, ["RRULE:FREQ=MONTHLY;BYMONTHDAY=3;COUNT=6", "EXDATE:20300503T020000Z"]);
+  for (const query of [{ limit: 0 }, { limit: 101 }, { timeMin: 7 }, { pageCursor: "a b" }]) {
+    await assert.rejects(client.events.listInstances(series.ref, query), isError("INVALID_ARGUMENT"), JSON.stringify(query));
+  }
+  await assert.rejects(client.events.listInstances({ calendarId: series.ref.calendarId, eventId: "a/b" }),
+    isError("INVALID_ARGUMENT"));
+  const first = await client.events.listInstances(series.ref, fixture.instanceQuery);
+  assert.deepEqual(first, { events: fixture.seriesInstances.slice(0, 2), nextPageCursor: "synthetic-instances-2" });
+  assert(first.events.every(event => event.recurrence === undefined && event.recurringEventId === series.ref.eventId));
+  const second = await client.events.listInstances(series.ref, { ...fixture.instanceQuery, pageCursor: first.nextPageCursor });
+  assert.deepEqual(second, { events: [fixture.seriesInstances[2]] });
+  assert.equal(second.events[0].status, "cancelled");
+  await assert.rejects(client.events.listInstances(fixture.eventDetails[0].ref), isError("INVALID_ARGUMENT"));
+  await assert.rejects(client.events.listInstances(series.ref), isError("INVALID_RESPONSE"), "an instance of another series");
+  await assert.rejects(client.events.get(series.ref), isError("INVALID_RESPONSE"), "a malformed rule");
+  const answered = await client.events.rsvp(series.ref, "accepted", { ifMatch: series.version });
+  assert.deepEqual([answered.ref, answered.myResponse, answered.recurrence], [series.ref, "accepted", undefined]);
+});
+
 test("meeting details, guest changes, RSVP comments and the retry contract", { timeout: 3000 }, async t => {
   const { connectionId, consumerId } = fixture;
   const { baseUrl, grant } = await harness(t, fixture.writeSteps);
@@ -330,6 +356,43 @@ test("the in-memory fake writes meeting details, guest changes and RSVP comments
   await client.events.rsvp(invitation.ref, "accepted", { comment: fixture.rsvpComment });
   const self = (await client.events.get(invitation.ref)).attendees.find(attendee => attendee.self);
   assert.deepEqual([self.responseStatus, self.comment], ["accepted", fixture.rsvpComment]);
+});
+
+test("the in-memory fake lists a series' instances and answers the whole series", { timeout: 3000 }, async () => {
+  const series = fixture.seriesDetails;
+  const fake = new FakeCalendarService({ calendarId: series.ref.calendarId,
+    events: [series, ...fixture.seriesInstances, fixture.eventDetails[0]] });
+  const client = new CalendarClient(fake.clientOptions());
+  assert.deepEqual((await client.events.get(series.ref)).recurrence, series.recurrence);
+  const listed = await client.events.list({ timeMin: "2030-01-01T00:00:00Z", timeMax: "2030-12-31T00:00:00Z" });
+  assert(!listed.events.some(event => event.ref.eventId === series.ref.eventId), "a list returns instances, not the series");
+  const all = await client.events.listInstances(series.ref);
+  assert.deepEqual(all, { events: fixture.seriesInstances });
+  const first = await client.events.listInstances(series.ref, { limit: 2 });
+  assert.deepEqual(first.events, fixture.seriesInstances.slice(0, 2));
+  assert.deepEqual((await client.events.listInstances(series.ref, { limit: 2, pageCursor: first.nextPageCursor })).events,
+    [fixture.seriesInstances[2]]);
+  assert.deepEqual((await client.events.listInstances(series.ref, { timeMin: "2030-02-01T00:00:00Z",
+    timeMax: "2030-03-01T00:00:00Z" })).events, [fixture.seriesInstances[1]]);
+  await assert.rejects(client.events.listInstances(series.ref, { timeMin: "2030-03-01T00:00:00Z",
+    timeMax: "2030-02-01T00:00:00Z" }), isError("INVALID_ARGUMENT"));
+  await assert.rejects(client.events.listInstances(fixture.eventDetails[0].ref), isError("INVALID_ARGUMENT"));
+  await assert.rejects(client.events.listInstances(fixture.seriesInstances[0].ref), isError("INVALID_ARGUMENT"));
+  await assert.rejects(client.events.listInstances({ ...series.ref, eventId: "absentseries" }), isError("NOT_FOUND"));
+  fake.failNext("events.listInstances", { code: "PROVIDER_UNAVAILABLE", retryAfter: 1 });
+  await assert.rejects(client.events.listInstances(series.ref), isError("PROVIDER_UNAVAILABLE"));
+
+  await assert.rejects(client.events.rsvp(series.ref, "accepted", { ifMatch: '"stale"' }), isError("VERSION_CONFLICT"));
+  const answered = await client.events.rsvp(series.ref, "accepted", { ifMatch: series.version });
+  assert.equal(answered.myResponse, "accepted");
+  assert.deepEqual((await client.events.listInstances(series.ref)).events.map(event => [event.status, event.myResponse]),
+    [["confirmed", "accepted"], ["confirmed", "accepted"], ["cancelled", undefined]]);
+  assert.deepEqual(fake.pending().map(notice => [notice.type, notice.ref.eventId, notice.origin]), [
+    ["event.rsvp_changed", fixture.seriesInstances[0].ref.eventId, "other"],
+    ["event.rsvp_changed", fixture.seriesInstances[1].ref.eventId, "other"],
+  ]);
+  fake.putEvent({ ...series, organizer: { email: series.ref.calendarId, self: true } });
+  await assert.rejects(client.events.rsvp(series.ref, "declined"), isError("FORBIDDEN"));
 });
 
 test("the in-memory fake pairs a consumer and grants consented features", { timeout: 3000 }, async () => {

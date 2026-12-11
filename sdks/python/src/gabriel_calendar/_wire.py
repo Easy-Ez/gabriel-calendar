@@ -137,7 +137,9 @@ class EventDetails(CalendarEvent):
     """The full event Google reports when it is read. Cancelled events carry only the snapshot fields.
 
     ``attendees_omitted`` means Google left out other guests. ``event_type`` is Google's type, such as
-    ``default``, ``focusTime``, ``outOfOffice`` or ``workingLocation``.
+    ``default``, ``focusTime``, ``outOfOffice`` or ``workingLocation``. ``recurrence`` holds Google's RRULE, EXRULE,
+    RDATE and EXDATE lines, unchanged, when a recurring series is read by its own ID; it is empty for instances and
+    single events, and notifications never carry it.
     """
 
     creator: Person | None = None
@@ -150,6 +152,7 @@ class EventDetails(CalendarEvent):
     attachments: tuple[Attachment, ...] = ()
     event_type: str | None = None
     transparency: str | None = None
+    recurrence: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -328,6 +331,9 @@ def decode_event_details(value: Any) -> EventDetails:
             and all(field not in item or _text(item[field], 4096) for field in ("htmlLink", "hangoutLink"))
             and ("eventType" not in item or _text(item["eventType"], 64))
             and item.get("transparency", "opaque") in ("opaque", "transparent"))
+    recurrence = item.get("recurrence", [])
+    require(isinstance(recurrence, list) and len(recurrence) <= 1000 and all(_text(line, 8192) for line in recurrence)
+            and ("recurrence" not in item or recurrence and "recurringEventId" not in item))
     return EventDetails(
         **_snapshot_fields(item),
         creator=_decode_person(item["creator"]) if "creator" in item else None,
@@ -335,7 +341,7 @@ def decode_event_details(value: Any) -> EventDetails:
         description=item.get("description"), html_link=item.get("htmlLink"), hangout_link=item.get("hangoutLink"),
         conference=_decode_conference(item["conference"]) if "conference" in item else None,
         attachments=tuple(map(_decode_attachment, attachments)), event_type=item.get("eventType"),
-        transparency=item.get("transparency"),
+        transparency=item.get("transparency"), recurrence=tuple(recurrence),
     )
 
 

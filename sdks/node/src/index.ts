@@ -54,6 +54,13 @@ export interface EventQuery {
   limit?: number;
 }
 export interface EventPage { events: EventDetails[]; nextPageCursor?: string }
+export interface InstanceQuery {
+  /** Optional RFC 3339 date-times with an explicit offset. Instances that overlap the range are returned. */
+  timeMin?: string;
+  timeMax?: string;
+  pageCursor?: string;
+  limit?: number;
+}
 export interface CreateEventInput {
   title: string; start: string; end: string; showAs?: "busy" | "free"; guests?: string[];
   /** Room resource emails from `rooms.list()`, added as resource attendees. */
@@ -297,7 +304,10 @@ export class CalendarClient {
     cancel: (ref: EventRef, options: ManageEventOptions) => this.manageEvent(ref, options),
     get: (ref: EventRef) => this.getEvent(ref),
     list: (query: EventQuery) => this.listEvents(query),
+    /** The instances of a recurring series, including cancelled ones, sorted by start. Pass the series' own reference. */
+    listInstances: (ref: EventRef, query?: InstanceQuery) => this.listInstances(ref, query),
     listInvitations: (query?: InvitationQuery) => this.listInvitations(query),
+    /** Answers one event, or every instance at once when `ref` is a recurring series itself. */
     rsvp: (ref: EventRef, status: Rsvp, options?: RsvpOptions) => this.rsvp(ref, status, options?.ifMatch, options?.comment),
   };
 
@@ -412,6 +422,28 @@ export class CalendarClient {
       (result.nextPageCursor === undefined || matches(result.nextPageCursor, /^[\x21-\x7e]{1,4096}$/)));
     const events = result.events.map(decodeEventDetails);
     requireValid(events.every(event => calendarId === "primary" || event.ref.calendarId === calendarId));
+    return { events, ...(result.nextPageCursor === undefined ? {} : { nextPageCursor: result.nextPageCursor as string }) };
+  }
+
+  private async listInstances(ref: EventRef, query: InstanceQuery = {}): Promise<EventPage> {
+    const { timeMin, timeMax, pageCursor, limit } = query ?? {};
+    requireValid(ref && matches(ref.calendarId, calendarPattern) && matches(ref.eventId, eventPattern) &&
+      optionalText(timeMin) && optionalText(timeMax) &&
+      (pageCursor === undefined || matches(pageCursor, /^[\x21-\x7e]{1,4096}$/)) &&
+      (limit === undefined || (Number.isInteger(limit) && limit >= 1 && limit <= 100)), "INVALID_ARGUMENT");
+    const params = new URLSearchParams();
+    if (timeMin !== undefined) params.set("timeMin", timeMin);
+    if (timeMax !== undefined) params.set("timeMax", timeMax);
+    if (pageCursor !== undefined) params.set("pageCursor", pageCursor);
+    if (limit !== undefined) params.set("limit", String(limit));
+    const search = params.size ? `?${params}` : "";
+    const path = `${this.path}/calendars/${encodeURIComponent(ref.calendarId)}/events/${encodeURIComponent(ref.eventId)}`;
+    const result = object(await this.call(`${path}/instances${search}`));
+    requireValid(Array.isArray(result.events) && result.events.length <= 100 &&
+      (result.nextPageCursor === undefined || matches(result.nextPageCursor, /^[\x21-\x7e]{1,4096}$/)));
+    const events = result.events.map(decodeEventDetails);
+    requireValid(events.every(event => (ref.calendarId === "primary" || event.ref.calendarId === ref.calendarId) &&
+      event.recurringEventId === ref.eventId));
     return { events, ...(result.nextPageCursor === undefined ? {} : { nextPageCursor: result.nextPageCursor as string }) };
   }
 

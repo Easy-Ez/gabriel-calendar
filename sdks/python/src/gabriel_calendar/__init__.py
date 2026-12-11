@@ -415,6 +415,35 @@ class _Events:
         require(all(calendar_id in ("primary", event.ref.calendar_id) for event in details))
         return EventPage(details, next_cursor)
 
+    async def list_instances(
+        self, ref: EventRef, *, time_min: str | None = None, time_max: str | None = None,
+        page_cursor: str | None = None, limit: int | None = None,
+    ) -> EventPage:
+        """Instances of a recurring series, including cancelled ones, sorted by start. Pass the series' own reference."""
+        require(isinstance(ref, EventRef) and matches(ref.calendar_id, CALENDAR_ID) and matches(ref.event_id, EVENT_ID)
+                and (time_min is None or isinstance(time_min, str)) and (time_max is None or isinstance(time_max, str))
+                and (page_cursor is None or matches(page_cursor, _PAGE_CURSOR))
+                and (limit is None or type(limit) is int and 1 <= limit <= 100), "INVALID_ARGUMENT")
+        query: dict[str, str] = {}
+        if time_min is not None:
+            query["timeMin"] = time_min
+        if time_max is not None:
+            query["timeMax"] = time_max
+        if page_cursor is not None:
+            query["pageCursor"] = page_cursor
+        if limit is not None:
+            query["limit"] = str(limit)
+        path = f"{self._client._path}/calendars/{quote(ref.calendar_id, safe='')}/events/{quote(ref.event_id, safe='')}"
+        result = object_value(await self._client._call(f"{path}/instances" + (f"?{urlencode(query)}" if query else "")))
+        events = result.get("events")
+        next_cursor = result.get("nextPageCursor")
+        require(isinstance(events, builtins.list) and len(events) <= 100
+                and ("nextPageCursor" not in result or matches(next_cursor, _PAGE_CURSOR)))
+        details = [decode_event_details(event) for event in events]
+        require(all(ref.calendar_id in ("primary", event.ref.calendar_id) and event.recurring_event_id == ref.event_id
+                    for event in details))
+        return EventPage(details, next_cursor)
+
     async def list_invitations(
         self, *, calendar_id: str = "primary", page_cursor: str | None = None, limit: int | None = None,
     ) -> InvitationPage:
@@ -423,7 +452,10 @@ class _Events:
     async def rsvp(
         self, ref: EventRef, status: Rsvp, *, if_match: str | None = None, comment: str | None = None,
     ) -> CalendarEvent:
-        """``comment`` is the note sent to the organizer with the response, up to 1,024 characters."""
+        """Answers one event, or every instance at once when ``ref`` is a recurring series itself.
+
+        ``comment`` is the note sent to the organizer with the response, up to 1,024 characters.
+        """
         require(
             isinstance(ref, EventRef) and matches(ref.calendar_id, CALENDAR_ID) and matches(ref.event_id, EVENT_ID)
             and status in RSVP_STATUSES and (if_match is None or matches(if_match, VERSION))

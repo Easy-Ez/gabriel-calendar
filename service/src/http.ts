@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError, calendarId, callbackPath, clientAddress, digest, eventId, log, opaque, record, text, uuid, webhookPath } from "./core.js";
 import {
-  createInput, eventsQuery, freeBusyInput, guestNotification, responses, rsvpComment, updateInput, validVersion,
+  createInput, eventsQuery, freeBusyInput, instancesQuery, guestNotification, responses, rsvpComment, updateInput, validVersion,
 } from "./google.js";
 import type { Feature, GoogleWrite, Rsvp } from "./google.js";
 import type { CalendarService } from "./service.js";
@@ -211,6 +211,13 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
         throw new ApiError("INVALID_ARGUMENT");
       }
       return ok(await service.invitations(credential, id, calendar, cursor ?? "", limit));
+    }
+    if (parts.length === 9 && parts[8] === "instances" && method === "GET") {
+      const params = query(url, ["pageCursor", "limit", "timeMin", "timeMax"]);
+      const optional = (name: string) => params.get(name) ?? undefined;
+      return ok(await service.instances(credential, id, calendar, segment(parts[7], eventId), instancesQuery({
+        timeMin: optional("timeMin"), timeMax: optional("timeMax"), pageCursor: optional("pageCursor") },
+      integer(params.get("limit"), 50, 1, 100))));
     }
     if (parts.length === 8 && method === "GET") {
       query(url, []);

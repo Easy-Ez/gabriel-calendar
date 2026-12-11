@@ -80,7 +80,8 @@ SDK v0.5 needs a service with migration 014 for new authorizations. Saved consum
 | List pending invitations | `await client.events.list_invitations(calendar_id=..., page_cursor=..., limit=...)` |
 | List events in a time range | `await client.events.list(time_min=..., time_max=..., q=..., page_cursor=..., limit=...)` |
 | Read an event with its guests, description and links | `await client.events.get(ref)` |
-| Reply to an invitation, optionally with a note | `await client.events.rsvp(ref, status, if_match=..., comment=...)` |
+| List the instances of a recurring series, including cancelled ones | `await client.events.list_instances(series_ref, time_min=..., time_max=..., page_cursor=..., limit=...)` |
+| Reply to an invitation or a whole recurring series, optionally with a note | `await client.events.rsvp(ref, status, if_match=..., comment=...)` |
 | Create an event with a description, location or Google Meet | `await client.events.create("primary", title=..., start=..., end=..., description=..., location=..., conference="meet", idempotency_key=..., notify_guests=...)` |
 | Update, invite or remove guests, or cancel | `await client.events.update(ref, start=..., end=..., description=..., location=..., add_guests=[...], remove_guests=[...], if_match=..., notify_guests=...)` or `await client.events.cancel(ref, if_match=..., notify_guests=...)` |
 | Decide whether to retry a failed call | `is_retryable(error)` |
@@ -88,6 +89,17 @@ SDK v0.5 needs a service with migration 014 for new authorizations. Saved consum
 | Query free/busy | `await client.freebusy.query(time_min=..., time_max=..., calendars=[...])` |
 
 Register handlers for `invitation.received`, `event.created`, `event.updated`, `event.cancelled`, or `event.rsvp_changed`. RSVP accepts `accepted`, `tentative`, or `declined`. Use the `ref` and current `version` from the event snapshot when updating or cancelling. Guest replies and room booking responses change the version without a notification: after `VERSION_CONFLICT`, read the latest version with `events.get(ref)`.
+
+Recurring meetings arrive as instances: notifications, `list()` and `list_invitations()` give each instance its own `ref` and the series ID in `recurring_event_id`. Group by that ID to treat a series as one item. `events.get(series_ref)` returns the series with its `recurrence` lines, `events.list_instances(series_ref)` lists every instance in start order with your `my_response`, and `events.rsvp(series_ref, status)` answers the whole series. Each instance whose response changed then arrives as `event.rsvp_changed` with `origin` `other`. Google does not document how a series reply treats instances the organizer changed or you answered one by one, so list the instances to check.
+
+```python
+from gabriel_calendar import EventRef
+
+series_ref = EventRef(instance.ref.calendar_id, instance.recurring_event_id)
+series = await client.events.get(series_ref)
+await client.events.rsvp(series_ref, "accepted", if_match=series.version)
+page = await client.events.list_instances(series_ref, time_min="2030-01-01T00:00:00Z")
+```
 
 The consumer grant supports writing to the linked primary calendar. Set `notify_guests` explicitly to `True` or `False` when creating, updating or cancelling an event with guests, and when adding or removing guests. Rooms are not guests.
 
@@ -154,6 +166,6 @@ async with client:
     # After the handler runs, fake.acknowledged includes notice["notificationId"].
 ```
 
-Writes through the client queue a notification with `origin` `this_consumer`, as the service does after its next sync. `fake.expire_cursor()` simulates a consumer that stayed offline past retention. Pass `transport` to `CalendarClient` to use any other HTTPX transport.
+Writes through the client queue a notification with `origin` `this_consumer`, as the service does after its next sync. Store a series with `recurrence` and its instances with `recurringEventId` to use `list_instances()`; a reply to the series answers its live instances and queues `event.rsvp_changed` with `origin` `other` for each one that changed. `fake.expire_cursor()` simulates a consumer that stayed offline past retention. Pass `transport` to `CalendarClient` to use any other HTTPX transport.
 
 [SDK method reference](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-surface) · [Client examples](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-examples) · [Service operator setup](https://github.com/Easy-Ez/gabriel-calendar/blob/main/docs/zh-CN/testing.md)

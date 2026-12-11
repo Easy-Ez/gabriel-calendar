@@ -17,7 +17,7 @@ const snapshotFields = ["ref", "status", "version", "title", "start", "end", "lo
   "originalStartTime", "organizer", "attendeeCount"] as const;
 const consentUrl = "https://consent.example.invalid/authorize";
 
-export type FakeOperation = "connect" | "status" | "authorizeFeatures" | "events.list" | "events.get" |
+export type FakeOperation = "connect" | "status" | "authorizeFeatures" | "events.list" | "events.listInstances" | "events.get" |
   "events.listInvitations" | "events.create" | "events.update" | "events.cancel" | "events.rsvp" | "rooms.list" |
   "rooms.listBuildings" | "freebusy.query" | "stream" | "ack" | "reset";
 /** An error the fake returns in the service's error envelope. The HTTP status defaults to the code's status. */
@@ -116,8 +116,13 @@ export class FakeCalendarService {
       getCredential: () => this.credential, fetch: this.fetch };
   }
 
-  /** Adds or replaces an event. Omitted detail fields take Google's defaults. */
+  /** Adds or replaces an event. Omitted detail fields take Google's defaults. A cancelled event keeps only its input. */
   putEvent(input: FakeEventInput): EventDetails {
+    if (input.status === "cancelled") {
+      const event = { ...input, ref: { calendarId: this.calendarId, eventId: input.ref.eventId } } as EventDetails;
+      this.events.set(event.ref.eventId, event);
+      return event;
+    }
     const attendees = input.attendees ?? [];
     const self = attendees.find(attendee => attendee.self);
     const event: EventDetails = {
@@ -290,6 +295,9 @@ export class FakeCalendarService {
       if (id === undefined && method === "POST") {
         return { operation: "events.create", credential: consumer, run: (body, request) => this.create(body, request) };
       }
+      if (id !== undefined && parts.length === 8 && parts[7] === "instances" && method === "GET") {
+        return { operation: "events.listInstances", credential: consumer, run: () => this.instances(id, url.searchParams) };
+      }
       if (id !== undefined && parts.length === 7 && method === "GET") {
         return { operation: "events.get", credential: consumer,
           run: () => json(this.events.get(id) ?? fail("NOT_FOUND")) };
@@ -398,10 +406,28 @@ export class FakeCalendarService {
     const timeMax = Date.parse(dateTime(params.get("timeMax")));
     if (timeMax <= timeMin) fail("INVALID_ARGUMENT");
     const words = params.get("q")?.toLowerCase();
-    const matching = [...this.events.values()].filter(event => event.status !== "cancelled" &&
+    // A list expands recurring series, so a series itself never appears; its instances do.
+    const matching = [...this.events.values()].filter(event => event.status !== "cancelled" && !event.recurrence &&
       timeOf(event.end) > timeMin && timeOf(event.start) < timeMax &&
       (!words || [event.title, event.description, event.location].some(field => field?.toLowerCase().includes(words))))
       .sort((a, b) => timeOf(a.start) - timeOf(b.start));
+    return this.page(matching, params, (_, index) => String(index), (_, cursor, index) => index > Number(cursor));
+  }
+
+  /** Instances stored with `recurringEventId` set to the series, including cancelled ones, sorted by start. */
+  private instances(id: string, params: URLSearchParams) {
+    const series = this.events.get(id);
+    if (!series || series.status === "cancelled") fail("NOT_FOUND");
+    if (!series!.recurrence?.length) fail("INVALID_ARGUMENT");
+    const bound = (name: string) => params.has(name) ? Date.parse(dateTime(params.get(name))) : undefined;
+    const timeMin = bound("timeMin");
+    const timeMax = bound("timeMax");
+    if (timeMin !== undefined && timeMax !== undefined && timeMax <= timeMin) fail("INVALID_ARGUMENT");
+    const startOf = (event: EventDetails) => timeOf(event.start ?? event.originalStartTime);
+    const matching = [...this.events.values()].filter(event => event.recurringEventId === id &&
+      (timeMin === undefined || timeOf(event.end ?? event.originalStartTime) > timeMin) &&
+      (timeMax === undefined || startOf(event) < timeMax))
+      .sort((a, b) => startOf(a) - startOf(b));
     return this.page(matching, params, (_, index) => String(index), (_, cursor, index) => index > Number(cursor));
   }
 
@@ -510,6 +536,12 @@ export class FakeCalendarService {
     return json(snapshot(changed));
   }
 
+  private answer(event: EventDetails, status: "accepted" | "tentative" | "declined", comment?: string): EventDetails {
+    return { ...event, version: this.nextVersion(), myResponse: status,
+      attendees: (event.attendees ?? []).map(attendee => attendee.self
+        ? { ...attendee, responseStatus: status, ...(comment === undefined ? {} : { comment }) } : attendee) };
+  }
+
   private rsvp(id: string, body: Record<string, unknown>, request: Request) {
     const { event, version } = this.writable(id, request);
     const { status, comment } = body;
@@ -518,10 +550,21 @@ export class FakeCalendarService {
     }
     if (event.organizer?.self === true || event.myResponse === undefined) fail("FORBIDDEN");
     if (version && version !== event.version) fail("VERSION_CONFLICT");
-    const changed: EventDetails = { ...event, version: this.nextVersion(), myResponse: status,
-      attendees: (event.attendees ?? []).map(attendee => attendee.self
-        ? { ...attendee, responseStatus: status, ...(comment === undefined ? {} : { comment: comment as string }) } : attendee) };
+    const changed = this.answer(event, status, comment as string | undefined);
     this.events.set(id, changed);
+    if (event.recurrence?.length) {
+      // Answering a series answers its live instances. The service reports each instance's change from its next sync,
+      // and those revisions are not the series revision the write returned, so their origin is "other".
+      for (const instance of [...this.events.values()]) {
+        if (instance.recurringEventId !== id || instance.status === "cancelled" || instance.myResponse === undefined) continue;
+        const answered = this.answer(instance, status, comment as string | undefined);
+        this.events.set(instance.ref.eventId, answered);
+        if (instance.myResponse !== status && this.options.echoWrites !== false) {
+          this.notify({ type: "event.rsvp_changed", event: answered, changedFields: ["myResponse"], origin: "other" });
+        }
+      }
+      return json(snapshot(changed));
+    }
     if (event.myResponse !== status) this.echo("event.rsvp_changed", changed, ["myResponse"]);
     return json(snapshot(changed));
   }

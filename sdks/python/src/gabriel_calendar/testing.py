@@ -24,7 +24,7 @@ import httpx
 __all__ = ["FakeCalendarService", "FakeError", "FakeOperation"]
 
 FakeOperation = Literal[
-    "connect", "status", "authorizeFeatures", "events.list", "events.get", "events.listInvitations", "events.create",
+    "connect", "status", "authorizeFeatures", "events.list", "events.listInstances", "events.get", "events.listInvitations", "events.create",
     "events.update", "events.cancel", "events.rsvp", "rooms.list", "rooms.listBuildings", "freebusy.query", "stream", "ack",
     "reset",
 ]
@@ -187,7 +187,15 @@ class FakeCalendarService:
                 "get_credential": lambda: self.credential, "transport": self.transport}
 
     def put_event(self, event: dict[str, Any]) -> dict[str, Any]:
-        """Adds or replaces an event given in the wire format. Omitted detail fields take Google's defaults."""
+        """Adds or replaces an event given in the wire format. Omitted detail fields take Google's defaults.
+
+        A cancelled event keeps only the fields given.
+        """
+        if event.get("status") == "cancelled":
+            stored = copy.deepcopy(event)
+            stored["ref"] = {"calendarId": self.calendar_id, "eventId": event["ref"]["eventId"]}
+            self._events[stored["ref"]["eventId"]] = stored
+            return copy.deepcopy(stored)
         attendees = event.get("attendees", [])
         own = next((attendee for attendee in attendees if attendee.get("self")), None)
         self._created += 1
@@ -366,6 +374,8 @@ class FakeCalendarService:
             if len(parts) == 6 and method == "POST":
                 return "events.create", consumer, self._create
             event_id = parts[6]
+            if len(parts) == 8 and parts[7] == "instances" and method == "GET":
+                return "events.listInstances", consumer, lambda *_: self._instances(event_id, params)
             if len(parts) == 7 and method == "GET":
                 return "events.get", consumer, lambda *_: _json(self._events.get(event_id) or _fail("NOT_FOUND"))
             if len(parts) == 7 and method == "PATCH":
@@ -468,11 +478,38 @@ class FakeCalendarService:
         limit, offset = self._limit(params), int(cursor) if cursor.isdigit() else _fail("INVALID_ARGUMENT")
         words = params.get("q", "").lower()
         matching = sorted((event for event in self._events.values()
-                           if event["status"] != "cancelled" and _time_of(event.get("end")) > time_min
+                           # A list expands recurring series, so a series itself never appears; its instances do.
+                           if event["status"] != "cancelled" and not event.get("recurrence")
+                           and _time_of(event.get("end")) > time_min
                            and _time_of(event.get("start")) < time_max
                            and (not words or any(words in (event.get(field) or "").lower()
                                                  for field in ("title", "description", "location")))),
                           key=lambda event: _time_of(event.get("start")))
+        page = copy.deepcopy(matching[offset:offset + limit])
+        return _json({"events": page,
+                      **({"nextPageCursor": str(offset + limit)} if len(matching) > offset + limit else {})})
+
+    def _instances(self, series_id: str, params: dict[str, str]) -> httpx.Response:
+        """Events stored with ``recurringEventId`` set to the series, including cancelled ones, sorted by start."""
+        series = self._events.get(series_id)
+        if series is None or series["status"] == "cancelled":
+            _fail("NOT_FOUND")
+        if not series.get("recurrence"):
+            _fail("INVALID_ARGUMENT")
+        time_min = _date_time(params["timeMin"]) if "timeMin" in params else None
+        time_max = _date_time(params["timeMax"]) if "timeMax" in params else None
+        if time_min is not None and time_max is not None and time_max <= time_min:
+            _fail("INVALID_ARGUMENT")
+        cursor = params.get("pageCursor", "0")
+        limit, offset = self._limit(params), int(cursor) if cursor.isdigit() else _fail("INVALID_ARGUMENT")
+
+        def start_of(event: dict[str, Any]) -> datetime:
+            return _time_of(event.get("start") or event.get("originalStartTime"))
+
+        matching = sorted((event for event in self._events.values()
+                           if event.get("recurringEventId") == series_id
+                           and (time_min is None or _time_of(event.get("end") or event.get("originalStartTime")) > time_min)
+                           and (time_max is None or start_of(event) < time_max)), key=start_of)
         page = copy.deepcopy(matching[offset:offset + limit])
         return _json({"events": page,
                       **({"nextPageCursor": str(offset + limit)} if len(matching) > offset + limit else {})})
@@ -591,6 +628,13 @@ class FakeCalendarService:
             self._write("event.updated", changed, fields)
         return _json(_snapshot(changed))
 
+    def _answer(self, event: dict[str, Any], status: str, comment: Any) -> dict[str, Any]:
+        changed = {**copy.deepcopy(event), "version": self._next_version(), "myResponse": status}
+        reply = {"responseStatus": status, **({"comment": comment} if comment is not None else {})}
+        changed["attendees"] = [{**attendee, **reply} if attendee.get("self") else attendee
+                                for attendee in changed.get("attendees", [])]
+        return changed
+
     def _rsvp(self, event_id: str, body: dict[str, Any], request: httpx.Request) -> httpx.Response:
         event = self._writable(event_id)
         status, comment = body.get("status"), body.get("comment")
@@ -601,11 +645,20 @@ class FakeCalendarService:
         version = request.headers.get("if-match")
         if version and version != event.get("version"):
             _fail("VERSION_CONFLICT")
-        changed = {**copy.deepcopy(event), "version": self._next_version(), "myResponse": status}
-        reply = {"responseStatus": status, **({"comment": comment} if comment is not None else {})}
-        changed["attendees"] = [{**attendee, **reply} if attendee.get("self") else attendee
-                                for attendee in changed.get("attendees", [])]
+        changed = self._answer(event, status, comment)
         self._events[event_id] = changed
+        if event.get("recurrence"):
+            # Answering a series answers its live instances. The service reports each instance's change from its next
+            # sync, and those revisions are not the series revision the write returned, so their origin is "other".
+            for instance in list(self._events.values()):
+                if (instance.get("recurringEventId") != event_id or instance["status"] == "cancelled"
+                        or "myResponse" not in instance):
+                    continue
+                answered = self._answer(instance, status, comment)
+                self._events[instance["ref"]["eventId"]] = answered
+                if instance["myResponse"] != status and self._echo:
+                    self.notify("event.rsvp_changed", answered, changed_fields=["myResponse"], origin="other")
+            return _json(_snapshot(changed))
         if event["myResponse"] != status:
             self._write("event.rsvp_changed", changed, ["myResponse"])
         return _json(_snapshot(changed))
