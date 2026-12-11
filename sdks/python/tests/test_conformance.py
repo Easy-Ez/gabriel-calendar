@@ -317,6 +317,43 @@ class EventQueries(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await client.events.get(event.ref), event)
 
 
+class Series(unittest.IsolatedAsyncioTestCase):
+    async def test_rule_instances_and_series_rsvp(self):
+        series, instances, query = FIXTURE["seriesDetails"], FIXTURE["seriesInstances"], FIXTURE["instanceQuery"]
+        ref = EventRef(series["ref"]["calendarId"], series["ref"]["eventId"])
+        bounds = dict(time_min=query["timeMin"], time_max=query["timeMax"], limit=query["limit"])
+        with harness(self, FIXTURE["seriesSteps"]) as (base, _, grant):
+            client = _client(base, grant)
+            read = await client.events.get(ref)
+            self.assertEqual(read.recurrence, tuple(series["recurrence"]))
+            self.assertEqual((read.my_response, read.recurring_event_id), ("needsAction", None))
+            for invalid in (dict(limit=0), dict(limit=101), dict(time_min=7), dict(page_cursor="a b")):
+                with self.assertRaisesRegex(CalendarError, "INVALID_ARGUMENT"):
+                    await client.events.list_instances(ref, **invalid)
+            with self.assertRaisesRegex(CalendarError, "INVALID_ARGUMENT"):
+                await client.events.list_instances(EventRef(ref.calendar_id, "a/b"))
+            first = await client.events.list_instances(ref, **bounds)
+            self.assertEqual(first.next_page_cursor, "synthetic-instances-2")
+            self.assertEqual([(event.ref.event_id, event.my_response, event.recurring_event_id, event.recurrence)
+                              for event in first.events],
+                             [(item["ref"]["eventId"], item["myResponse"], ref.event_id, ()) for item in instances[:2]])
+            self.assertEqual(first.events[1].original_start_time.date_time, instances[1]["originalStartTime"]["dateTime"])
+            second = await client.events.list_instances(ref, **bounds, page_cursor=first.next_page_cursor)
+            self.assertEqual(second.next_page_cursor, None)
+            [cancelled] = second.events
+            self.assertEqual((cancelled.ref.event_id, cancelled.status, cancelled.my_response),
+                             (instances[2]["ref"]["eventId"], "cancelled", None))
+            single = FIXTURE["eventDetails"][0]["ref"]
+            with self.assertRaisesRegex(CalendarError, "INVALID_ARGUMENT"):
+                await client.events.list_instances(EventRef(single["calendarId"], single["eventId"]))
+            with self.assertRaisesRegex(CalendarError, "INVALID_RESPONSE"):
+                await client.events.list_instances(ref)
+            with self.assertRaisesRegex(CalendarError, "INVALID_RESPONSE"):
+                await client.events.get(ref)
+            answered = await client.events.rsvp(ref, "accepted", if_match=series["version"])
+            self.assertEqual((answered.ref, answered.my_response), (ref, "accepted"))
+
+
 class Writes(unittest.IsolatedAsyncioTestCase):
     async def test_meeting_details_guest_changes_rsvp_comments_and_retries(self):
         raw, patch = FIXTURE["meetingInput"], FIXTURE["guestUpdate"]
@@ -435,6 +472,48 @@ class Fake(unittest.IsolatedAsyncioTestCase):
         await client.events.rsvp(ref, "accepted", comment=FIXTURE["rsvpComment"])
         [own] = [attendee for attendee in (await client.events.get(ref)).attendees if attendee.is_self]
         self.assertEqual((own.response_status, own.comment), ("accepted", FIXTURE["rsvpComment"]))
+
+    async def test_series_instances_and_series_rsvp(self):
+        series, instances = FIXTURE["seriesDetails"], FIXTURE["seriesInstances"]
+        single = FIXTURE["eventDetails"][0]
+        fake = FakeCalendarService(calendar_id=series["ref"]["calendarId"], events=[series, *instances, single])
+        client = CalendarClient(**fake.client_options())
+        ref = EventRef(series["ref"]["calendarId"], series["ref"]["eventId"])
+        ids = [item["ref"]["eventId"] for item in instances]
+        self.assertEqual((await client.events.get(ref)).recurrence, tuple(series["recurrence"]))
+        listed = await client.events.list(time_min="2030-01-01T00:00:00Z", time_max="2030-12-31T00:00:00Z")
+        self.assertNotIn(ref.event_id, [event.ref.event_id for event in listed.events])
+        everything = await client.events.list_instances(ref)
+        self.assertEqual([event.ref.event_id for event in everything.events], ids)
+        self.assertIsNone(everything.next_page_cursor)
+        first = await client.events.list_instances(ref, limit=2)
+        self.assertEqual([event.ref.event_id for event in first.events], ids[:2])
+        rest = await client.events.list_instances(ref, limit=2, page_cursor=first.next_page_cursor)
+        self.assertEqual([event.ref.event_id for event in rest.events], ids[2:])
+        february = await client.events.list_instances(ref, time_min="2030-02-01T00:00:00Z", time_max="2030-03-01T00:00:00Z")
+        self.assertEqual([event.ref.event_id for event in february.events], ids[1:2])
+        with self.assertRaisesRegex(CalendarError, "INVALID_ARGUMENT"):
+            await client.events.list_instances(ref, time_min="2030-03-01T00:00:00Z", time_max="2030-02-01T00:00:00Z")
+        for other, code in ((single["ref"]["eventId"], "INVALID_ARGUMENT"), (ids[0], "INVALID_ARGUMENT"),
+                            ("absentseries", "NOT_FOUND")):
+            with self.assertRaisesRegex(CalendarError, code):
+                await client.events.list_instances(EventRef(ref.calendar_id, other))
+        fake.fail_next("events.listInstances", FakeError("PROVIDER_UNAVAILABLE", retry_after=1))
+        with self.assertRaisesRegex(CalendarError, "PROVIDER_UNAVAILABLE"):
+            await client.events.list_instances(ref)
+
+        with self.assertRaisesRegex(CalendarError, "VERSION_CONFLICT"):
+            await client.events.rsvp(ref, "accepted", if_match='"stale"')
+        answered = await client.events.rsvp(ref, "accepted", if_match=series["version"])
+        self.assertEqual(answered.my_response, "accepted")
+        after = await client.events.list_instances(ref)
+        self.assertEqual([(event.status, event.my_response) for event in after.events],
+                         [("confirmed", "accepted"), ("confirmed", "accepted"), ("cancelled", None)])
+        self.assertEqual([(notice["type"], notice["ref"]["eventId"], notice["origin"]) for notice in fake.pending()],
+                         [("event.rsvp_changed", ids[0], "other"), ("event.rsvp_changed", ids[1], "other")])
+        fake.put_event({**series, "organizer": {"email": ref.calendar_id, "self": True}})
+        with self.assertRaisesRegex(CalendarError, "FORBIDDEN"):
+            await client.events.rsvp(ref, "declined")
 
     async def test_pairing_and_feature_consent(self):
         fake = FakeCalendarService(consent_grants=["freebusy"])

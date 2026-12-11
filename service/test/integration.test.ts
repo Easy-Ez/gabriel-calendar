@@ -187,6 +187,9 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   let manageStatus = 200;
   let meetUnavailable = false;
   const rangeQueries: Record<string, string>[] = [];
+  const instanceQueries: Record<string, string>[] = [];
+  // Expanded instances of recurring series, keyed by instance ID, as Google's instances endpoint reports them.
+  const seriesInstances = new Map<string, Record<string, any>>();
   let fakeError: unknown;
   const fake = createServer((req, res) => {
     void (async () => {
@@ -368,6 +371,27 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
         if (changes.length - index > 1) return send({ items: changes.slice(index, index + 1), nextPageToken: "next" });
         return send({ items: changes.slice(index), nextSyncToken: String(changes.length) });
       }
+      if (path.startsWith(eventsPath + "/") && path.endsWith("/instances")) {
+        assert.equal(req.method, "GET");
+        const seriesId = path.split("/").at(-2)!;
+        instanceQueries.push(Object.fromEntries(url.searchParams));
+        assert.equal(url.searchParams.get("showDeleted"), "true");
+        assert.equal(url.searchParams.get("singleEvents"), null);
+        assert.match(url.searchParams.get("fields")!, /^nextPageToken,items\(id,status,etag,.*,recurrence\)$/);
+        const offset = Number(url.searchParams.get("pageToken") ?? "0");
+        if (!Number.isInteger(offset)) return send({ error: { code: 400, errors: [{ reason: "invalid" }] } }, 400);
+        const bound = (time: { date?: string; dateTime?: string }) => Date.parse(time.dateTime ?? time.date!);
+        const timeMin = url.searchParams.get("timeMin");
+        const timeMax = url.searchParams.get("timeMax");
+        // Google filters by the instance's times and lists instances in their original order.
+        const items = [...seriesInstances.values()].filter(item => item.recurringEventId === seriesId &&
+          (!timeMin || bound(item.end ?? item.originalStartTime) > Date.parse(timeMin)) &&
+          (!timeMax || bound(item.start ?? item.originalStartTime) < Date.parse(timeMax)))
+          .sort((a, b) => bound(a.originalStartTime) - bound(b.originalStartTime));
+        const size = Number(url.searchParams.get("maxResults"));
+        return send({ items: items.slice(offset, offset + size),
+          ...(items.length > offset + size ? { nextPageToken: String(offset + size) } : {}) });
+      }
       if (path.startsWith(eventsPath + "/")) {
         const id = path.split("/").at(-1)!;
         const entry = live.get(id);
@@ -411,6 +435,17 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
         const updated = { ...entry, etag: '"v2"', attendees: entry.attendees.map(attendee =>
           attendee.self ? { ...attendee, responseStatus, ...(comment === undefined ? {} : { comment }) } : attendee) };
         live.set(id, updated);
+        if ("recurrence" in entry) {
+          // Google answers every instance of the series and reports each instance's revision to sync, not the series.
+          for (const [key, item] of seriesInstances) {
+            if (item.recurringEventId !== id || item.status === "cancelled") continue;
+            const instance = { ...item, etag: '"answered"', attendees: item.attendees.map((attendee: { self?: boolean }) =>
+              attendee.self ? { ...attendee, responseStatus, ...(comment === undefined ? {} : { comment }) } : attendee) };
+            seriesInstances.set(key, instance);
+            changes.push(instance);
+          }
+          return send(updated);
+        }
         changes.push(updated);
         return send(updated);
       }
@@ -1326,6 +1361,121 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert.equal((await fetch(freeBusyUpgrade.callback)).status, 200);
   assert.deepEqual((await json(await request(path, reader.credential))).capabilities, capabilities);
   assert.deepEqual(await setupState(), initialTiming);
+  // A recurring series: its rule, its instances and one answer for the whole series.
+  const eventIds = (page: { events: { ref: { eventId: string } }[] }) => page.events.map(item => item.ref.eventId);
+  for (let batch = await poll(); batch.length; batch = await poll()) {
+    assert.equal((await ack(batch.at(-1).cursor)).status, 204);
+  }
+  const seriesRule = ["RRULE:FREQ=MONTHLY;BYMONTHDAY=10;COUNT=4", "EXDATE;VALUE=DATE:20300410"];
+  const series = { ...invited("monthlyseries", "Synthetic monthly"), start: { date: "2030-01-10" },
+    end: { date: "2030-01-11" }, recurrence: seriesRule };
+  const nextDay = (day: string) => new Date(Date.parse(day) + 86_400_000).toISOString().slice(0, 10);
+  const occurrence = (day: string, start = day) => ({ ...invited("monthlyseries_" + day.replaceAll("-", ""), "Synthetic monthly"),
+    recurringEventId: "monthlyseries", originalStartTime: { date: day }, start: { date: start }, end: { date: nextDay(start) } });
+  const january = occurrence("2030-01-10");
+  // The organizer moved February's meeting before January's, so it is an exception.
+  const february = occurrence("2030-02-10", "2030-01-09");
+  const march = { id: "monthlyseries_20300310", status: "cancelled", recurringEventId: "monthlyseries",
+    originalStartTime: { date: "2030-03-10" } };
+  for (const item of [january, february, march]) seriesInstances.set(item.id, item);
+  live.set(series.id, series);
+  changes.push(january, february);
+  await pool.query("UPDATE connections SET sync_retry_at=now(),sync_due_at=now() WHERE id=$1", [connectionId]);
+  await service.tick();
+  const seeded = await poll();
+  assert.deepEqual(seeded.map((item: { type: string; ref: { eventId: string } }) => [item.type, item.ref.eventId]),
+    [["invitation.received", january.id], ["invitation.received", february.id]]);
+  assert.equal((await ack(seeded.at(-1).cursor)).status, 204);
+  assert(seeded.every((item: { event: object }) => !("recurrence" in item.event)), "the rule is not part of the snapshot");
+
+  const seriesPath = path + "/calendars/primary/events/monthlyseries";
+  const seriesRead = await json(await request(seriesPath, reader.credential));
+  assert.deepEqual(seriesRead.recurrence, seriesRule);
+  assert.deepEqual([seriesRead.myResponse, seriesRead.recurringEventId], ["needsAction", undefined]);
+  // An instance never carries the rule, even if a copy reported one.
+  live.set(january.id, { ...january, recurrence: seriesRule } as typeof january);
+  assert.equal((await json(await request(path + "/calendars/primary/events/" + january.id, reader.credential))).recurrence,
+    undefined);
+  live.delete(january.id);
+  const withRule = (rule: unknown) => ({ ...series, recurrence: rule }) as unknown as typeof series;
+  for (const rule of [["FREQ=DAILY"], ["RRULE:FREQ=DAILY\nRRULE:FREQ=WEEKLY"], "RRULE:FREQ=DAILY", [7],
+    Array(1001).fill("RRULE:FREQ=DAILY"), ["RRULE:FREQ=DAILY;X-NOTE=" + "x".repeat(8192)]]) {
+    live.set(series.id, withRule(rule));
+    assert.equal((await json(await request(seriesPath, reader.credential), 503)).error.code, "PROVIDER_UNAVAILABLE",
+      JSON.stringify(rule).slice(0, 40));
+  }
+  live.set(series.id, series);
+
+  const instancesPath = seriesPath + "/instances";
+  const allInstances = await json(await request(instancesPath, reader.credential));
+  assert.deepEqual(instanceQueries.at(-1), { showDeleted: "true", maxResults: "50", fields: instanceQueries.at(-1)!.fields });
+  assert.deepEqual(allInstances.events.map((item: { ref: { eventId: string }; status: string; myResponse?: string }) =>
+    [item.ref.eventId, item.status, item.myResponse]),
+  [[february.id, "confirmed", "needsAction"], [january.id, "confirmed", "needsAction"], [march.id, "cancelled", undefined]]);
+  assert.deepEqual(allInstances.events[2], { ref: { calendarId: calendar, eventId: march.id }, status: "cancelled",
+    recurringEventId: "monthlyseries", originalStartTime: { date: "2030-03-10" } });
+  assert.deepEqual(allInstances.events[0].originalStartTime, { date: "2030-02-10" });
+  assert.equal(allInstances.events[0].recurrence, undefined);
+  assert.equal(allInstances.nextPageCursor, undefined);
+  const firstInstances = await json(await request(instancesPath + "?limit=2", reader.credential));
+  assert.deepEqual(eventIds(firstInstances), [february.id, january.id]);
+  const lookups = instanceQueries.length;
+  const restInstances = await json(await request(instancesPath + "?limit=2&pageCursor=" +
+    encodeURIComponent(firstInstances.nextPageCursor), reader.credential));
+  assert.deepEqual(eventIds(restInstances), [march.id]);
+  assert.equal(restInstances.nextPageCursor, undefined);
+  assert.equal(instanceQueries.at(-1)!.pageToken, firstInstances.nextPageCursor);
+  assert.equal(instanceQueries.length, lookups + 1);
+  const rangedInstances = await json(await request(instancesPath + "?timeMin=2030-01-10T00:00:00Z&timeMax=" +
+    encodeURIComponent("2030-03-01T00:00:00+08:00"), reader.credential));
+  assert.deepEqual([instanceQueries.at(-1)!.timeMin, instanceQueries.at(-1)!.timeMax],
+    ["2030-01-10T00:00:00.000Z", "2030-02-28T16:00:00.000Z"]);
+  assert.deepEqual(eventIds(rangedInstances), [january.id]);
+  assert.equal((await json(await request(instancesPath + "?timeMax=2030-01-10T00:00:00Z", reader.credential))).events.length, 1);
+  for (const invalid of ["?limit=0", "?limit=101", "?timeMin=2030-01-10", "?timeMax=2030-01-10T25:00:00Z",
+    "?timeMin=2030-02-01T00:00:00Z&timeMax=2030-01-01T00:00:00Z", "?pageCursor=a%20b", "?q=monthly", "?rsvp=needsAction"]) {
+    assert.equal((await json(await request(instancesPath + invalid, reader.credential), 400)).error.code, "INVALID_ARGUMENT",
+      invalid);
+  }
+  assert.equal((await json(await request(instancesPath + "?pageCursor=foreign", reader.credential), 400)).error.code,
+    "INVALID_ARGUMENT");
+  assert.equal((await json(await request(path + "/calendars/primary/events/anotherinvite/instances", reader.credential), 400))
+    .error.code, "INVALID_ARGUMENT", "a single event is not a series");
+  live.set(january.id, january);
+  assert.equal((await json(await request(path + "/calendars/primary/events/" + january.id + "/instances",
+    reader.credential), 400)).error.code, "INVALID_ARGUMENT", "an instance is not a series");
+  live.delete(january.id);
+  assert.equal((await request(path + "/calendars/primary/events/absentseries/instances", reader.credential)).status, 404);
+  assert.equal((await request(instancesPath.replace("/primary/", "/other/"), reader.credential)).status, 404);
+  assert.equal((await request(instancesPath, teamToken)).status, 401);
+
+  const seriesRsvp = path + "/calendars/" + encodeURIComponent(calendar) + "/events/monthlyseries/rsvp";
+  live.set(series.id, { ...series, organizer: { email: calendar, self: true } } as typeof series);
+  assert.equal((await json(await request(seriesRsvp, reader.credential, "PUT", { status: "accepted" }), 403)).error.code,
+    "FORBIDDEN", "the linked user's own series");
+  live.set(series.id, { ...series, status: "cancelled" });
+  assert.equal((await request(seriesRsvp, reader.credential, "PUT", { status: "accepted" })).status, 404);
+  assert.equal((await request(instancesPath, reader.credential)).status, 404);
+  live.set(series.id, series);
+  assert.equal((await json(await request(seriesRsvp, reader.credential, "PUT", { status: "accepted" },
+    { "If-Match": '"stale"' }), 409)).error.code, "VERSION_CONFLICT");
+  patchStatus = 503;
+  assert.equal((await json(await request(seriesRsvp, reader.credential, "PUT", { status: "accepted" }), 502)).error.code,
+    "OUTCOME_UNKNOWN");
+  patchStatus = 200;
+  const seriesAnswer = await json(await request(seriesRsvp, reader.credential, "PUT", { status: "accepted" },
+    { "If-Match": series.etag }));
+  assert.deepEqual([seriesAnswer.ref.eventId, seriesAnswer.myResponse, seriesAnswer.recurrence],
+    ["monthlyseries", "accepted", undefined]);
+  await service.tick();
+  const answeredNotices = await poll();
+  assert.deepEqual(answeredNotices.map((item: { type: string; ref: { eventId: string }; origin: string; changedFields: string[] }) =>
+    [item.type, item.ref.eventId, item.origin, item.changedFields]),
+  [["event.rsvp_changed", january.id, "other", ["myResponse"]], ["event.rsvp_changed", february.id, "other", ["myResponse"]]]);
+  assert.equal((await ack(answeredNotices.at(-1).cursor)).status, 204);
+  assert.deepEqual((await json(await request(instancesPath, reader.credential))).events.map(
+    (item: { myResponse?: string }) => item.myResponse), ["accepted", "accepted", undefined]);
+  live.delete(series.id);
   const remainingRsvp = path + "/calendars/" + encodeURIComponent(calendar) + "/events/anotherinvite/rsvp";
   for (const status of ["accepted", "declined"]) {
     assert.equal((await json(await request(remainingRsvp, reader.credential, "PUT", { status }))).myResponse, status);

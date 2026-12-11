@@ -6,7 +6,7 @@ import { ApiError, digest, locked, log, nonce, Security, transaction, uuid } fro
 import type { Connection, Settings } from "./core.js";
 import { classify, Google, GoogleError, optionalScopes, providerError, watchTtl } from "./google.js";
 import type {
-  CalendarEvent, CreateEvent, EventsQuery, Feature, FreeBusyQuery, GoogleWrite, Payload, Rsvp, UpdateEvent,
+  CalendarEvent, CreateEvent, EventsQuery, Feature, FreeBusyQuery, GoogleWrite, InstancesQuery, Payload, Rsvp, UpdateEvent,
 } from "./google.js";
 
 const sessionLifetimeMs = 15 * 60_000;
@@ -694,6 +694,10 @@ export class CalendarService {
 
   events(bearer: string, id: string, calendar: string, query: EventsQuery) {
     return this.eventRead(bearer, id, calendar, (access, owned) => this.google.events(access, owned, query));
+  }
+
+  instances(bearer: string, id: string, calendar: string, event: string, query: InstancesQuery) {
+    return this.eventRead(bearer, id, calendar, (access, owned) => this.google.instances(access, owned, event, query));
   }
 
   /** Remembers which consumer produced a Google revision, so its notification can report the origin. */

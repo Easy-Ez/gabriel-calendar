@@ -57,8 +57,11 @@ export interface EventDetails extends CalendarEvent {
   attachments?: Attachment[];
   eventType?: string;
   transparency?: "opaque" | "transparent";
+  /** The series' RRULE, EXRULE, RDATE and EXDATE lines as Google reports them. Only a recurring series has them. */
+  recurrence?: string[];
 }
 export type EventsQuery = { timeMin: string; timeMax: string; q?: string; pageCursor?: string; limit: number };
+export type InstancesQuery = { timeMin?: string; timeMax?: string; pageCursor?: string; limit: number };
 export type GoogleWrite = { event: CalendarEvent; googleConfirmedAt?: number };
 export type FreeBusyQuery = { timeMin: string; timeMax: string; calendars: string[] };
 export interface Room {
@@ -344,7 +347,15 @@ function conference(value: unknown) {
 const detailFields = "id,status,etag,summary,location,start,end,recurringEventId,originalStartTime,organizer," +
   "creator,attendees(email,displayName,responseStatus,comment,optional,self,resource,organizer),attendeesOmitted," +
   "description,htmlLink,hangoutLink,conferenceData(conferenceSolution(name),entryPoints(entryPointType,uri,label))," +
-  "attachments(fileUrl,title,mimeType),eventType,transparency";
+  "attachments(fileUrl,title,mimeType),eventType,transparency,recurrence";
+const recurrenceLine = /^(?:RRULE|EXRULE|RDATE|EXDATE)[:;][\x20-\x7e]+$/;
+
+/** Google's recurrence lines of a series, passed through unchanged. Anything else is a malformed provider response. */
+function recurrence(value: unknown) {
+  if (!Array.isArray(value) || value.length > 1000 ||
+      !value.every(line => typeof line === "string" && line.length <= 8192 && recurrenceLine.test(line))) throw malformed();
+  return value.length ? [...value as string[]] : undefined;
+}
 
 export function details(calendar: string, value: unknown): EventDetails {
   const { event } = observe(calendar, value);
@@ -369,8 +380,14 @@ export function details(calendar: string, value: unknown): EventDetails {
   });
   result.eventType = text(input.eventType, 64) && /^[A-Za-z]+$/.test(input.eventType) ? input.eventType : "default";
   result.transparency = input.transparency === "transparent" ? "transparent" : "opaque";
+  if (input.recurrence !== undefined && event.recurringEventId === undefined) {
+    const rules = recurrence(input.recurrence);
+    if (rules) result.recurrence = rules;
+  }
   return result;
 }
+
+const validCursor = (value: unknown): value is string | undefined => value === undefined || (text(value, 4096) && /^[\x21-\x7e]+$/.test(value));
 
 export function eventsQuery(input: { timeMin: unknown; timeMax: unknown; q: unknown; pageCursor: unknown }, limit: number):
   EventsQuery {
@@ -379,11 +396,20 @@ export function eventsQuery(input: { timeMin: unknown; timeMax: unknown; q: unkn
   if (q !== undefined && (!text(q, 1024) || !q.trim() || !q.isWellFormed() || /[\x00-\x1f\x7f]/.test(q))) {
     throw new ApiError("INVALID_ARGUMENT");
   }
-  if (pageCursor !== undefined && (!text(pageCursor, 4096) || !/^[\x21-\x7e]+$/.test(pageCursor))) {
-    throw new ApiError("INVALID_ARGUMENT");
-  }
+  if (!validCursor(pageCursor)) throw new ApiError("INVALID_ARGUMENT");
   return { timeMin: start, timeMax: end, limit, ...(q === undefined ? {} : { q }),
     ...(pageCursor === undefined ? {} : { pageCursor }) };
+}
+
+/** Both bounds are optional. When both are given, `timeMax` follows `timeMin`. */
+export function instancesQuery(input: { timeMin: unknown; timeMax: unknown; pageCursor: unknown }, limit: number):
+  InstancesQuery {
+  const timeMin = input.timeMin === undefined ? undefined : writeTime(input.timeMin);
+  const timeMax = input.timeMax === undefined ? undefined : writeTime(input.timeMax);
+  if (timeMin !== undefined && timeMax !== undefined && timeMax <= timeMin) throw new ApiError("INVALID_ARGUMENT");
+  if (!validCursor(input.pageCursor)) throw new ApiError("INVALID_ARGUMENT");
+  return { limit, ...(timeMin === undefined ? {} : { timeMin }), ...(timeMax === undefined ? {} : { timeMax }),
+    ...(input.pageCursor === undefined ? {} : { pageCursor: input.pageCursor as string }) };
 }
 
 const tracked = ["status", "title", "start", "end", "location", "myResponse", "recurringEventId", "originalStartTime"] as const;
@@ -421,6 +447,17 @@ function editGuests(current: Record<string, unknown>[], change: { add: string[];
   const kept = current.filter(attendee => !(guest(attendee) && removed.has(key(attendee.email))));
   const listed = new Set(kept.map(attendee => key(attendee.email)));
   return [...kept, ...change.add.filter(email => !listed.has(key(email))).map(email => ({ email }))];
+}
+
+function eventPage(calendar: string, value: unknown, limit: number): { events: EventDetails[]; nextPageCursor?: string } {
+  const result = record(value);
+  if (!result || (result.items !== undefined && (!Array.isArray(result.items) || result.items.length > limit))) {
+    throw malformed();
+  }
+  const events = ((result.items as unknown[] | undefined) ?? []).map(item => details(calendar, item));
+  if (result.nextPageToken === undefined) return { events };
+  if (!text(result.nextPageToken, 4096) || !/^[\x21-\x7e]+$/.test(result.nextPageToken)) throw malformed();
+  return { events, nextPageCursor: result.nextPageToken };
 }
 
 export class Google {
@@ -534,14 +571,34 @@ export class Google {
       timeMax: query.timeMax, maxResults: String(query.limit), fields: `nextPageToken,items(${detailFields})` });
     if (query.q !== undefined) params.set("q", query.q);
     if (query.pageCursor !== undefined) params.set("pageToken", query.pageCursor);
-    const result = record(await this.calendar(access, `/calendars/${encoded(calendar)}/events?${params}`));
-    if (!result || (result.items !== undefined && (!Array.isArray(result.items) || result.items.length > query.limit))) {
-      throw malformed();
+    return eventPage(calendar, await this.calendar(access, `/calendars/${encoded(calendar)}/events?${params}`), query.limit);
+  }
+
+  /**
+   * One page of a series' instances, including cancelled ones, sorted by start. Google does not document the order of
+   * its instances results, so each page is sorted here; a cancelled instance sorts by its original start.
+   */
+  async instances(access: string, calendar: string, id: string, query: InstancesQuery) {
+    const path = `/calendars/${encoded(calendar)}/events/${encoded(id)}`;
+    if (query.pageCursor === undefined) {
+      const series = record(await this.calendar(access, `${path}?${new URLSearchParams({ fields: "id,status,recurrence" })}`));
+      if (!series || series.id !== id) throw malformed();
+      if (series.status === "cancelled") throw new ApiError("NOT_FOUND");
+      if (series.recurrence === undefined || !recurrence(series.recurrence)) throw new ApiError("INVALID_ARGUMENT");
     }
-    const events = ((result.items as unknown[] | undefined) ?? []).map(item => details(calendar, item));
-    if (result.nextPageToken === undefined) return { events };
-    if (!text(result.nextPageToken, 4096) || !/^[\x21-\x7e]+$/.test(result.nextPageToken)) throw malformed();
-    return { events, nextPageCursor: result.nextPageToken };
+    const params = new URLSearchParams({ showDeleted: "true", maxResults: String(query.limit),
+      fields: `nextPageToken,items(${detailFields})` });
+    if (query.timeMin !== undefined) params.set("timeMin", query.timeMin);
+    if (query.timeMax !== undefined) params.set("timeMax", query.timeMax);
+    if (query.pageCursor !== undefined) params.set("pageToken", query.pageCursor);
+    const page = eventPage(calendar, await this.calendar(access, `${path}/instances?${params}`), query.limit);
+    if (page.events.some(event => event.recurringEventId !== id)) throw malformed();
+    const startOf = (event: EventDetails) => {
+      const time = event.start ?? event.originalStartTime;
+      return time ? Date.parse("dateTime" in time ? time.dateTime : time.date + "T00:00:00Z") : Number.POSITIVE_INFINITY;
+    };
+    page.events.sort((a, b) => startOf(a) - startOf(b));
+    return page;
   }
 
   async readCopy(access: string, calendar: string, id: string, deadline: AbortSignal) {
@@ -755,13 +812,17 @@ export class Google {
     }));
   }
 
+  /**
+   * Answers one event, or a whole recurring series when `id` is the series itself. Google then reports each instance's
+   * new revision to the normal synchronization path.
+   */
   async rsvp(access: string, calendar: string, id: string, status: Rsvp, ifMatch?: string, comment?: string) {
     const path = `/calendars/${encoded(calendar)}/events/${encoded(id)}`;
     const current = record(await this.calendar(access, path));
     const self = current && selfAttendee(current);
     if (!current || current.id !== id || current.status === "cancelled") throw new ApiError("NOT_FOUND");
     if (!self || !text(self.email, 512) || self.resource === true || self.organizer === true ||
-        record(current.organizer)?.self === true || current.recurrence !== undefined) throw new ApiError("FORBIDDEN");
+        record(current.organizer)?.self === true) throw new ApiError("FORBIDDEN");
     if (!validVersion(current.etag)) throw malformed();
     if (ifMatch && ifMatch !== current.etag) throw new ApiError("VERSION_CONFLICT");
 

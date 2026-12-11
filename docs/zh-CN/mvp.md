@@ -9,13 +9,14 @@
 | Google 连接 | 一个测试项目。用户在浏览器同意离线授权后，服务自动连接 Google 返回的主日历 |
 | 通知 | 新邀请、新事件、改期和其他详情变化、取消、本人 RSVP 变化 |
 | 查询与回复 | 查询待回复邀请和任意时间段内的事件，读取会议详情。支持接受、暂定和拒绝并附留言，返回 Google 确认的结果 |
+| 重复会议 | 通知、列表和邀请都按单次实例给出，实例带 `recurringEventId`。用系列 ID 可以读取周期规则、按开始时间列出全部实例（含已取消的）和本人在每个实例上的回复，也可以一次回复整个系列 |
 | 创建事件 | 已授权的客户端可在主日历创建单次定时事件，可带描述、地点和 Google Meet 会议链接，支持幂等重试。添加来宾时须明确选择是否通知来宾 |
 | 管理事件 | 已授权的客户端可按版本改期、改标题、改描述和地点、增删来宾或取消由本人组织的单次定时事件。带来宾或增删来宾的写入须明确选择是否通知来宾。描述、地点和留言只在处理请求时使用，不落库、不写日志 |
 | 会议室与忙闲 | 列出所在 Workspace 组织的会议室和楼宇，查询本人、同事和会议室的忙碌时段，创建事件时加入会议室。结果只在处理请求时使用，不落库、不写日志。用户在同意页没勾选对应权限时，这两项返回 `INSUFFICIENT_SCOPE`，连接本身照常可用 |
 | 消费体验 | Node.js 和 Python 共用协议。消费者可独立确认、断线补收和检测缺口。离线超过通知保留期后，SDK 发出缺口通知并用同一授权跳到最新位置继续收取。SDK 提供判断错误能否重试的方法 |
 | 连接管理 | 查看状态、重新授权、撤销连接及其消费凭据 |
 
-Google 的邀请设置可能使邀请先出现在邮件中，等用户操作后才进入日历。重复会议的 RSVP 使用已定位的单次实例。 [邀请可见性](https://developers.google.com/workspace/calendar/api/concepts/inviting-attendees-to-events) · [重复会议](https://developers.google.com/workspace/calendar/api/guides/recurringevents)
+Google 的邀请设置可能使邀请先出现在邮件中，等用户操作后才进入日历。回复整个系列后，Google 逐个推送实例的变化，每个回复有变化的实例各发一条 `event.rsvp_changed`。Google 文档没有说明系列回复对单独改过的实例和已单独回复的实例有什么影响，回复后按系列列出实例查看。 [邀请可见性](https://developers.google.com/workspace/calendar/api/concepts/inviting-attendees-to-events) · [重复会议](https://developers.google.com/workspace/calendar/api/guides/recurringevents)
 
 ## 验收顺序
 

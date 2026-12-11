@@ -43,6 +43,11 @@ export interface EventDetails extends CalendarEvent {
   /** Google's event type, such as `default`, `focusTime`, `outOfOffice` or `workingLocation`. */
   eventType?: string;
   transparency?: "opaque" | "transparent";
+  /**
+   * Google's RRULE, EXRULE, RDATE and EXDATE lines, unchanged. Only a recurring series read by its own ID has them;
+   * instances and single events do not. Notifications never carry them.
+   */
+  recurrence?: string[];
 }
 interface Delivery {
   schemaVersion: 1;
@@ -200,6 +205,9 @@ export function decodeEventDetails(value: unknown): EventDetails {
     return requiredText(attachment.fileUrl, 4096) && optionalString(attachment.title, 8192) &&
       optionalString(attachment.mimeType, 255);
   })));
+  requireValid(item.recurrence === undefined || (Array.isArray(item.recurrence) && item.recurrence.length >= 1 &&
+    item.recurrence.length <= 1000 && item.recurrence.every(line => requiredText(line, 8192)) &&
+    item.recurringEventId === undefined));
   return item as unknown as EventDetails;
 }
 

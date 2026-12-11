@@ -71,7 +71,8 @@ SDK v0.5 needs a service with migration 014 for new authorizations. Saved consum
 | List pending invitations | `await client.events.listInvitations({ calendarId, pageCursor, limit })` |
 | List events in a time range | `await client.events.list({ timeMin, timeMax, q, pageCursor, limit })` |
 | Read an event with its guests, description and links | `await client.events.get(ref)` |
-| Reply to an invitation, optionally with a note | `await client.events.rsvp(ref, status, { ifMatch, comment })` |
+| List the instances of a recurring series, including cancelled ones | `await client.events.listInstances(seriesRef, { timeMin, timeMax, pageCursor, limit })` |
+| Reply to an invitation or a whole recurring series, optionally with a note | `await client.events.rsvp(ref, status, { ifMatch, comment })` |
 | Create an event with a description, location or Google Meet | `await client.events.create("primary", { title, start, end, description, location, conference: "meet" }, { idempotencyKey, notifyGuests })` |
 | Update, invite or remove guests, or cancel | `await client.events.update(ref, { title, start, end, description, location, addGuests, removeGuests }, { ifMatch, notifyGuests })` or `await client.events.cancel(ref, { ifMatch, notifyGuests })` |
 | Decide whether to retry a failed call | `isRetryable(error)` |
@@ -79,6 +80,15 @@ SDK v0.5 needs a service with migration 014 for new authorizations. Saved consum
 | Query free/busy | `await client.freebusy.query({ timeMin, timeMax, calendars })` |
 
 Register handlers for `invitation.received`, `event.created`, `event.updated`, `event.cancelled`, or `event.rsvp_changed`. RSVP accepts `accepted`, `tentative`, or `declined`. Use the `ref` and current `version` from the event snapshot when updating or cancelling. Guest replies and room booking responses change the version without a notification: after `VERSION_CONFLICT`, read the latest version with `events.get(ref)`.
+
+Recurring meetings arrive as instances: notifications, `list()` and `listInvitations()` give each instance its own `ref` and the series ID in `recurringEventId`. Group by that ID to treat a series as one item. `events.get(seriesRef)` returns the series with its `recurrence` lines, `events.listInstances(seriesRef)` lists every instance in start order with your `myResponse`, and `events.rsvp(seriesRef, status)` answers the whole series. Each instance whose response changed then arrives as `event.rsvp_changed` with `origin: "other"`. Google does not document how a series reply treats instances the organizer changed or you answered one by one, so list the instances to check.
+
+```js
+const seriesRef = { calendarId: instance.ref.calendarId, eventId: instance.recurringEventId };
+const series = await client.events.get(seriesRef);
+await client.events.rsvp(seriesRef, "accepted", { ifMatch: series.version });
+const { events } = await client.events.listInstances(seriesRef, { timeMin: "2030-01-01T00:00:00Z" });
+```
 
 The consumer grant supports writing to the linked primary calendar. Set `notifyGuests` explicitly to `true` or `false` when creating, updating or cancelling an event with guests, and when adding or removing guests. Rooms are not guests.
 
@@ -142,6 +152,6 @@ fake.failNext("ack", { code: "PROVIDER_UNAVAILABLE" });
 // After the handler runs, fake.acknowledged includes notice.notificationId.
 ```
 
-Writes through the client queue a notification with `origin: "this_consumer"`, as the service does after its next sync. `fake.expireCursor()` simulates a consumer that stayed offline past retention. Pass `fetch` in `ClientOptions` to use any other HTTP layer.
+Writes through the client queue a notification with `origin: "this_consumer"`, as the service does after its next sync. Store a series with `recurrence` and its instances with `recurringEventId` to use `listInstances()`; a reply to the series answers its live instances and queues `event.rsvp_changed` with `origin: "other"` for each one that changed. `fake.expireCursor()` simulates a consumer that stayed offline past retention. Pass `fetch` in `ClientOptions` to use any other HTTP layer.
 
 [SDK method reference](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-surface) · [Client examples](https://github.com/Easy-Ez/gabriel-calendar/blob/main/spec/api.md#sdk-examples) · [Service operator setup](https://github.com/Easy-Ez/gabriel-calendar/blob/main/docs/zh-CN/testing.md)
