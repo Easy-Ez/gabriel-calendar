@@ -8,7 +8,7 @@ Use HTTPS and `Authorization: Bearer <credential>` on SDK routes. The team token
 
 | Method and path | Authorization | Success |
 | --- | --- | --- |
-| `GET /healthz` | Public | `200` with `{ "status": "ok" }` when the migrated database is reachable |
+| `GET /healthz` | Public | `200` with `{ "status": "ok", "version": "0.7.0", "commit": "<sha>" }` when the migrated database is reachable. `version` is the release version in `sdks/node/package.json` when the service was built. `commit` is the 40-character Git commit it was built from, suffixed `-dirty` if tracked files had uncommitted changes, and is absent for a build outside Git |
 | `POST /v1/connect-sessions` | Team enrollment token | `201` with `sessionId`, `sessionCredential`, `authorizationUrl` and `expiresAt`. Send `{"features":[]}` for base consent, or select `freebusy` and/or `rooms`. The response echoes explicit selections in `requestedFeatures`. An omitted selection keeps the legacy request for both features. |
 | `POST /v1/connections/{connectionId}/authorize-features` | Bound consumer grant | `201` with the same session fields, including `requestedFeatures`. Supply at least one optional feature. The Google account and primary calendar must match the current connection. Poll the session as usual. |
 | `GET /v1/connect-sessions/{sessionId}` | Matching session credential | `200` with `status` of `pending`, `connected` or `failed`, and `oauth` progress. A connected session includes `connectionId` |
