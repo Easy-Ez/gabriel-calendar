@@ -9,6 +9,7 @@ import {
 import type { Feature, GoogleWrite, Rsvp } from "./google.js";
 import type { CalendarService } from "./service.js";
 import { admin } from "./admin.js";
+import { build } from "./build-info.js";
 import { RateLimiter } from "./rate-limit.js";
 
 const bodyLimit = 65_536;
@@ -90,7 +91,7 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
   if (method === "GET" && pathname === "/healthz") {
     query(url, []);
     await service.pool.query("SELECT 1 FROM connections LIMIT 1");
-    return ok({ status: "ok" });
+    return ok({ status: "ok", ...build });
   }
   if (method === "GET" && pathname === callbackPath) {
     // Google can append scope, authuser, prompt and other response metadata.

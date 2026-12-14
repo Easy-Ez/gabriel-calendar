@@ -78,7 +78,11 @@ test("service CLI migrates and serves readiness", { skip: !process.env.GABRIEL_T
       await delay(50);
     }
     assert.equal(healthy?.status, 200);
-    assert.deepEqual(await healthy?.json(), { status: "ok" });
+    const { version } = JSON.parse(await readFile(new URL("../../../sdks/node/package.json", import.meta.url), "utf8"));
+    const health = await healthy?.json() as { status: string; version: string; commit?: string };
+    // Readiness names the release the build-info step stamped, never configuration or secrets.
+    assert.deepEqual(health, { status: "ok", version, ...(health.commit === undefined ? {} : { commit: health.commit }) });
+    assert(health.commit === undefined || /^[0-9a-f]{40}(-dirty)?$/.test(health.commit));
     const signIn = (password: string) => fetch(base + "/admin/login", {
       method: "POST", redirect: "manual", headers: { Origin: env.PUBLIC_BASE_URL },
       body: new URLSearchParams({ username: "admin", password }),

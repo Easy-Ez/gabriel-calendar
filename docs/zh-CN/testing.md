@@ -92,7 +92,7 @@ node dist/service/src/main.js reset-admin-password
    npm start
    ```
 
-4. 验证公网 `GET /healthz` 返回 200。在 `/admin` 创建接入码，用已确认的测试账号完成授权后，使用该连接的 consumer grant 读取状态。确认 `lastSyncAt` 和 `watchExpiresAt` 非空，发出测试变更后确认 `lastWebhookAt` 推进。
+4. 验证公网 `GET /healthz` 返回 200，且 `version` 和 `commit` 与本次构建一致。在 `/admin` 创建接入码，用已确认的测试账号完成授权后，使用该连接的 consumer grant 读取状态。确认 `lastSyncAt` 和 `watchExpiresAt` 非空，发出测试变更后确认 `lastWebhookAt` 推进。
 5. 在已确认的测试账号和日历上验证 RSVP。按下方验收步骤记录结果。日志与验收记录只保留请求 ID、操作、错误码和必要时间戳。
 6. 先启动 SSE，再用 SDK 创建无来宾的合成事件，比较创建响应和 `event.created` 的事件引用。用同一个幂等键重试，确认事件引用相同。
 7. 用事件当前版本改期，等待 SSE 收到 `event.updated` 并确认，然后用新版本取消并等待 `event.cancelled`。

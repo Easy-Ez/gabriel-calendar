@@ -74,6 +74,10 @@ The service fetches the event from the bound primary calendar and verifies that 
 
 Creating, updating or cancelling an event with guests requires an explicit notification policy, even when suppressing notifications. Room attendees are not guests and do not require a policy. The service forwards that policy to Google and checks the current guest list before managing an existing event. It rejects incomplete attendee lists. A guest change requires the policy when the event has guests before or after it. Google replaces the attendee list on update, so the service sends back every kept attendee with its reply and adds new guests without one. Creation includes the normalized guest list and policy in the idempotency fingerprint. The write responses and SSE event snapshots contain the organizer and guest count but no guest email list; reading or listing events returns the guest list. Each guest's connected calendar observes its own Google event copy and gets its own notification sequence.
 
+## Readiness and build identity
+
+`GET /healthz` checks that the migrated database answers, then reports the build: the release version from `sdks/node/package.json`, which the release command bumps, and the Git commit the service was built from. `npm run build` stamps both into the compiled service after TypeScript compilation, so a deployed copy of `dist/service/src` carries its own identity. The response holds no configuration, credentials or connection data.
+
 ## Verification
 
 The service uses a simulated Google HTTP server with a private PostgreSQL test cluster. Both SDKs use the same [HTTP and notification fixtures](fixtures/mvp.json), and their in-memory fake services are tested against the same fixture events and notifications. The service integration test validates the fixture and delivered notifications against the [schema](schema/notification.schema.json). Live Google acceptance is a separate test-project exercise.

@@ -9,7 +9,7 @@
     "sdks/node"
   ],
   "scripts": {
-    "build": "tsc && npm run build -w gabriel-calendar",
+    "build": "tsc && node scripts/build-info.mjs && npm run build -w gabriel-calendar",
     "demo:invitations": "npm run build -w gabriel-calendar && node examples/node/invitation-demo.mjs",
     "migrate": "node dist/service/src/main.js migrate",
     "start": "node dist/service/src/main.js",
