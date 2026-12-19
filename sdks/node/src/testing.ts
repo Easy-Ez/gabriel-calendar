@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import type { CalendarFeature, ClientOptions } from "./index.js";
+import type { CalendarFeature, ClientOptions, Grant } from "./index.js";
 import type {
   Attendee, Building, CalendarEvent, CalendarType, EventDetails, FreeBusyQuery, FreeBusyResult, Notification, Room,
 } from "./wire.js";
@@ -17,7 +17,7 @@ const snapshotFields = ["ref", "status", "version", "title", "start", "end", "lo
   "originalStartTime", "organizer", "attendeeCount"] as const;
 const consentUrl = "https://consent.example.invalid/authorize";
 
-export type FakeOperation = "connect" | "status" | "authorizeFeatures" | "events.list" | "events.listInstances" | "events.get" |
+export type FakeOperation = "connect" | "status" | "authorizeFeatures" | "addConsumer" | "events.list" | "events.listInstances" | "events.get" |
   "events.listInvitations" | "events.create" | "events.update" | "events.cancel" | "events.rsvp" | "rooms.list" |
   "rooms.listBuildings" | "freebusy.query" | "stream" | "ack" | "reset";
 /** An error the fake returns in the service's error envelope. The HTTP status defaults to the code's status. */
@@ -78,7 +78,8 @@ interface Reader { controller: ReadableStreamDefaultController<Uint8Array>; sent
 
 /**
  * An in-memory Gabriel Calendar service for tests. Pass `fetch` to the client, then script notifications,
- * acknowledgements, events and errors. It runs without network access and keeps one connection and consumer.
+ * acknowledgements, events and errors. It runs without network access and keeps one connection and consumer: it records
+ * consumers added with `addConsumer()` but serves only its own.
  */
 export class FakeCalendarService {
   readonly baseUrl = "https://calendar.example.invalid";
@@ -90,6 +91,8 @@ export class FakeCalendarService {
   /** Notification IDs in the order the consumer acknowledged them. */
   readonly acknowledged: string[] = [];
   readonly requests: { operation: FakeOperation; method: string; path: string }[] = [];
+  /** Grants paired by `addConsumer()`, in order. */
+  readonly addedConsumers: Grant[] = [];
   readonly features: Set<CalendarFeature>;
   readonly fetch: typeof globalThis.fetch = (input, init) => this.handle(new Request(input, init));
   private readonly events = new Map<string, EventDetails>();
@@ -259,6 +262,13 @@ export class FakeCalendarService {
     if (parts[1] !== "connections" || parts[2] !== this.connectionId) return fail("NOT_FOUND");
     const rest = parts.slice(3).join("/");
     if (!rest && method === "GET") return { operation: "status", credential: consumer, run: () => json(this.status()) };
+    if (rest === "consumers" && method === "POST") {
+      return { operation: "addConsumer", credential: consumer, run: () => {
+        const grant = { connectionId: this.connectionId, consumerId: randomUUID(), credential: token() };
+        this.addedConsumers.push(grant);
+        return json(grant, 201);
+      } };
+    }
     if (rest === "authorize-features" && method === "POST") {
       return { operation: "authorizeFeatures", credential: consumer, run: body => this.session(body.features) };
     }

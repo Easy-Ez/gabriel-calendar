@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from gabriel_calendar import (
-    CalendarClient, CalendarError, EventRef, Notification, Person, decode_notification, is_retryable,
+    CalendarClient, CalendarError, EventRef, Grant, Notification, Person, decode_notification, is_retryable,
 )
 from gabriel_calendar.testing import FakeCalendarService, FakeError
 
@@ -112,6 +112,15 @@ class Conformance(unittest.IsolatedAsyncioTestCase):
                 open_browser=lambda url: self.assertEqual(url, "https://consent.example.invalid/authorize"),
             ), ["freebusy"])
             self.assertEqual(client.consumer_id, FIXTURE["consumerId"])
+
+    async def test_add_consumer(self):
+        with harness(self, FIXTURE["addConsumerSteps"]) as (base, _, grant):
+            client = CalendarClient(base_url=base, connection_id=FIXTURE["connectionId"],
+                                    consumer_id=FIXTURE["consumerId"], get_credential=lambda: grant)
+            self.assertEqual(await client.add_consumer(),
+                             Grant(FIXTURE["connectionId"], FIXTURE["addedConsumerId"], grant))
+            with self.assertRaisesRegex(CalendarError, "INVALID_RESPONSE"):
+                await client.add_consumer()
 
     async def test_old_server_cannot_silently_request_extra_scopes(self):
         step = FIXTURE["steps"][0]
@@ -522,6 +531,10 @@ class Fake(unittest.IsolatedAsyncioTestCase):
             open_browser=lambda url: self.assertEqual(url, "https://consent.example.invalid/authorize"))
         self.assertEqual(client.consumer_id, fake.consumer_id)
         self.assertEqual(await client.authorize_features(["rooms", "freebusy"], open_browser=lambda _: None), ["freebusy"])
+        added = await client.add_consumer()
+        self.assertEqual(fake.added_consumers, [added])
+        self.assertEqual(added.connection_id, fake.connection_id)
+        self.assertNotEqual(added.consumer_id, fake.consumer_id)
         raw = FIXTURE["roomCreateInput"]
         options = dict(title=raw["title"], start=raw["start"], end=raw["end"], rooms=raw["rooms"],
                        idempotency_key=FIXTURE["roomCreateKey"])

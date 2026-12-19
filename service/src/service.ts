@@ -394,6 +394,32 @@ export class CalendarService {
     }
   }
 
+  /**
+   * Pairs another consumer with a connection whose consumer grant the caller holds, without a new consent. The grant
+   * already reaches everything the new consumer can, so this widens nothing; each consumer keeps its own reader.
+   */
+  async addConsumer(bearer: string, id: string) {
+    const consumer = randomUUID();
+    const credential = nonce();
+    const db = await this.pool.connect();
+    try {
+      return await transaction(db, async () => {
+        const { rows: [connection] } = await db.query<Connection>(
+          "SELECT * FROM connections WHERE id=$1 FOR UPDATE", [id]);
+        // Under the connection's lock, so a disconnect that revokes its consumers cannot miss this one.
+        await this.grant(bearer, id, undefined, db);
+        this.active(connection!);
+        const expired = await this.expiredThrough(db, id, connection!.pruned_through);
+        await db.query(
+          `INSERT INTO consumers (id,connection_id,grant_digest,checkpoint) VALUES ($1,$2,$3,$4)`,
+          [consumer, id, digest(credential), expired]);
+        return { connectionId: id, consumerId: consumer, credential };
+      });
+    } finally {
+      db.release();
+    }
+  }
+
   private async expiredThrough(db: Pool | PoolClient, id: string, pruned: string) {
     const { rows: [boundary] } = await db.query<{ seq: string }>(
       `SELECT greatest($2::bigint,coalesce(max(seq),0)) AS seq FROM notifications

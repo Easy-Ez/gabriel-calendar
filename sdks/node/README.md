@@ -66,6 +66,7 @@ SDK v0.5 needs a service with migration 014 for new authorizations. Saved consum
 | Check available optional features | `await client.getFeatures()` |
 | Add permissions to an active connection | `await client.authorizeFeatures(["rooms"])` |
 | Attach to a saved consumer | `new CalendarClient({ baseUrl, connectionId, consumerId, getCredential })` |
+| Pair another consumer for a second process, without consent | `await client.addConsumer()` returns a grant to save |
 | Register a handler | `client.on(type, handler)` returns an unsubscribe function |
 | Start and stop SSE | `await client.start()` and `await client.stop()` |
 | List pending invitations | `await client.events.listInvitations({ calendarId, pageCursor, limit })` |

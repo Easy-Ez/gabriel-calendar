@@ -168,6 +168,11 @@ async function route(service: CalendarService, req: IncomingMessage, url: URL, s
     return ok(await service.freeBusy(credential, id, freeBusyInput(await body(req, ["timeMin", "timeMax", "calendars"]))));
   }
   if (parts[4] === "consumers") {
+    if (parts.length === 5 && method === "POST") {
+      query(url, []);
+      await body(req, [], true);
+      return ok(await service.addConsumer(credential, id), 201);
+    }
     if (parts.length === 7) {
       const consumer = segment(parts[5], uuid);
       if (parts[6] === "notifications" && method === "GET") {
@@ -259,7 +264,7 @@ function limits(service: CalendarService): Limits {
     // Each SDK credential gets its own budget; one address (an office NAT, say) gets ten budgets in total.
     credential: new RateLimiter(perMinute, Math.max(30, perMinute / 2)),
     address: new RateLimiter(perMinute * 10, perMinute * 5),
-    // Starting an authorization or finishing it in the browser is rare for a real person.
+    // Starting an authorization, finishing it in the browser or adding a consumer is rare for a real person.
     enrollment: new RateLimiter(service.config.enrollmentPerMinute ?? 20,
       Math.max(1, Math.floor((service.config.enrollmentPerMinute ?? 20) / 2))),
   };
@@ -270,7 +275,7 @@ function throttle(service: CalendarService, limiter: Limits, req: IncomingMessag
   const address = clientAddress(req, service.config.trustProxy);
   let wait = limiter.address.take(address);
   if (!wait && (pathname === callbackPath || (req.method === "POST" &&
-      (pathname === "/v1/connect-sessions" || /^\/v1\/connections\/[^/]+\/authorize-features$/.test(pathname))))) {
+      (pathname === "/v1/connect-sessions" || /^\/v1\/connections\/[^/]+\/(?:authorize-features|consumers)$/.test(pathname))))) {
     wait = limiter.enrollment.take(address);
   }
   const authorization = req.headersDistinct.authorization;

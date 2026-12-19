@@ -135,6 +135,15 @@ test("feature consent keeps the existing consumer and reports partial consent", 
   assert.equal(client.consumerId, consumerId);
 });
 
+test("adding a consumer returns a new grant on the same connection", { timeout: 3000 }, async t => {
+  const { baseUrl, grant } = await harness(t, fixture.addConsumerSteps);
+  const { connectionId, consumerId } = fixture;
+  const client = new CalendarClient({ baseUrl, connectionId, consumerId, getCredential: () => grant });
+  const added = await client.addConsumer();
+  assert.deepEqual({ ...added }, { connectionId, consumerId: fixture.addedConsumerId, credential: grant });
+  await assert.rejects(client.addConsumer(), isError("INVALID_RESPONSE"), "the server must not return this consumer");
+});
+
 test("an older server cannot silently request all scopes", { timeout: 3000 }, async t => {
   const [step] = fixture.steps;
   const { requestedFeatures, ...payload } = step.payload;
@@ -402,6 +411,10 @@ test("the in-memory fake pairs a consumer and grants consented features", { time
   assert.equal(client.consumerId, fake.consumerId);
   assert.deepEqual(await client.getFeatures(), []);
   assert.deepEqual(await client.authorizeFeatures(["rooms", "freebusy"], { openBrowser: () => {} }), ["freebusy"]);
+  const added = await client.addConsumer();
+  assert.deepEqual(fake.addedConsumers, [added]);
+  assert.equal(added.connectionId, fake.connectionId);
+  assert.notEqual(added.consumerId, fake.consumerId);
   const created = await client.events.create("primary", fixture.roomCreateInput, { idempotencyKey: fixture.roomCreateKey });
   assert.deepEqual(await client.events.create("primary", fixture.roomCreateInput, { idempotencyKey: fixture.roomCreateKey }),
     created);

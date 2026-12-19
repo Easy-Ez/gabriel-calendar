@@ -21,10 +21,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
+from . import Grant
+
 __all__ = ["FakeCalendarService", "FakeError", "FakeOperation"]
 
 FakeOperation = Literal[
-    "connect", "status", "authorizeFeatures", "events.list", "events.listInstances", "events.get", "events.listInvitations", "events.create",
+    "connect", "status", "authorizeFeatures", "addConsumer", "events.list", "events.listInstances", "events.get", "events.listInvitations", "events.create",
     "events.update", "events.cancel", "events.rsvp", "rooms.list", "rooms.listBuildings", "freebusy.query", "stream", "ack",
     "reset",
 ]
@@ -143,7 +145,8 @@ class FakeCalendarService:
 
     ``features`` are the optional features the connection was granted. ``consent_grants`` are the features the
     simulated user grants on a consent screen and default to every requested feature. With ``echo_writes``, each
-    write queues a notification with origin ``this_consumer``, as the service does after its next sync.
+    write queues a notification with origin ``this_consumer``, as the service does after its next sync. Consumers added
+    with ``add_consumer()`` are recorded in ``added_consumers``; the fake serves only its own consumer.
     """
 
     base_url = "https://calendar.example.invalid"
@@ -162,6 +165,7 @@ class FakeCalendarService:
         self.features = set(features)
         self.acknowledged: list[str] = []
         self.requests: list[tuple[str, str, str]] = []
+        self.added_consumers: list[Grant] = []
         self.transport: httpx.AsyncBaseTransport = _Transport(self)
         self._consent_grants = consent_grants
         self._rooms = list(rooms)
@@ -322,6 +326,12 @@ class FakeCalendarService:
             headers = {"Retry-After": str(error.retry_after)} if error.retry_after else None
             return _json(self._envelope(error), error.http_status, headers)
 
+    def _add_consumer(self) -> httpx.Response:
+        grant = Grant(self.connection_id, str(uuid.uuid4()), _token())
+        self.added_consumers.append(grant)
+        return _json({"connectionId": grant.connection_id, "consumerId": grant.consumer_id,
+                      "credential": grant.credential}, 201)
+
     def _route(self, method: str, path: str, query: dict[str, list[str]]) -> tuple[str, str, Callable[..., Any]]:
         params = {key: values[0] for key, values in query.items()}
         parts = [unquote(part) for part in path.split("/")[1:]]
@@ -348,6 +358,8 @@ class FakeCalendarService:
         rest = "/".join(parts[3:])
         if not rest and method == "GET":
             return "status", consumer, lambda *_: _json(self._status())
+        if rest == "consumers" and method == "POST":
+            return "addConsumer", consumer, lambda *_: self._add_consumer()
         if rest == "authorize-features" and method == "POST":
             return "authorizeFeatures", consumer, lambda body, _: self._session(body.get("features"))
         if rest == "rooms" and method == "GET":
