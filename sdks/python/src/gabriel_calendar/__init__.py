@@ -581,6 +581,17 @@ class CalendarClient:
         except TimeoutError:
             raise CalendarError("CONSENT_EXPIRED") from None
 
+    async def add_consumer(self) -> Grant:
+        """Pairs another consumer with this connection without a browser consent.
+
+        For a second process that needs its own notification reader. The new grant reaches what this one does; save it
+        like the grant from ``connect()``.
+        """
+        grant = object_value(await self._call(f"{self._path}/consumers", method="POST"))
+        require(grant.get("connectionId") == self.connection_id and matches(grant.get("consumerId"), UUID)
+                and grant.get("consumerId") != self.consumer_id and matches(grant.get("credential"), CREDENTIAL))
+        return Grant(self.connection_id, grant["consumerId"], grant["credential"])
+
     def on(self, kind: str, handler: Handler | None = None):
         handlers = self._handlers.setdefault(kind, [])
 

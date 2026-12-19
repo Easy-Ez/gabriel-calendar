@@ -387,6 +387,17 @@ export class CalendarClient {
     return this.getFeatures();
   }
 
+  /**
+   * Pairs another consumer with this connection without a browser consent, for a second process that needs its own
+   * notification reader. The new grant reaches what this one does; save it like the grant from `connect()`.
+   */
+  async addConsumer(): Promise<Grant> {
+    const grant = object(await this.call(`${this.path}/consumers`, { method: "POST" }));
+    requireValid(grant.connectionId === this.connectionId && matches(grant.consumerId, uuid) &&
+      grant.consumerId !== this.consumerId && matches(grant.credential, credentialPattern));
+    return { connectionId: this.connectionId, consumerId: grant.consumerId, credential: grant.credential };
+  }
+
   on<T extends keyof CalendarEvents>(type: T, handler: Handler<CalendarEvents[T]>): () => void {
     let handlers = this.handlers.get(type);
     if (!handlers) this.handlers.set(type, handlers = new Set());

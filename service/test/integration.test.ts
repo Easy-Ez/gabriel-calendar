@@ -688,6 +688,18 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
     "freebusy.read", "rooms.read"];
   assert.deepEqual((await json(await request(path, reader.credential))).capabilities, capabilities);
   assert.deepEqual((await json(await request(path, secondReader.credential))).capabilities, capabilities);
+  const consumers = path + "/consumers";
+  assert.equal((await request(consumers, teamToken, "POST")).status, 401);
+  assert.equal((await request(consumers, session.credential, "POST")).status, 401);
+  assert.equal((await request("/v1/connections/" + randomUUID() + "/consumers", reader.credential, "POST")).status, 401);
+  assert.equal((await request(consumers, reader.credential, "POST", { features: [] })).status, 400);
+  const sibling = await json(await request(consumers, reader.credential, "POST"), 201);
+  assert.equal(sibling.connectionId, connectionId);
+  assert(![reader.consumerId, secondReader.consumerId].includes(sibling.consumerId));
+  assert.notEqual(sibling.credential, reader.credential);
+  assert.deepEqual((await json(await request(path, sibling.credential))).capabilities, capabilities);
+  assert.equal((await request(consumers + "/" + reader.consumerId + "/notifications", sibling.credential)).status, 401,
+    "a sibling reads only its own notifications");
 
   assert.equal((await request(path + "/rooms", teamToken)).status, 401);
   assert.deepEqual(await json(await request(path + "/rooms", reader.credential)), { rooms: [
@@ -1509,6 +1521,8 @@ test("Google HTTP simulation with PostgreSQL", { skip: !process.env.GABRIEL_TEST
   assert(stopped > 0);
   assert.equal((await request(readerPath + "/notifications", reader.credential)).status, 401);
   assert.equal((await request(path, reader.credential)).status, 401);
+  assert.equal((await request(path, sibling.credential)).status, 401, "disconnecting revokes added consumers too");
+  assert.equal((await request(path + "/consumers", reader.credential, "POST")).status, 401);
   assert.equal((await json(await request(visitorConnection, visitorReader.credential))).status, "active");
   assert.match(await (await admin("/admin")).text(), /Disconnected/);
 

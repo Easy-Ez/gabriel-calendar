@@ -4,7 +4,7 @@ One deployment serves one Google project and watches the primary calendar of eac
 
 ## HTTP endpoints
 
-Use HTTPS and `Authorization: Bearer <credential>` on SDK routes. The team token can start an authorization session. The session credential from that response is required to read the session and redeem it once after consent. The consumer credential authorizes delivery, reads and supported writes on its linked primary calendar. The `X-Request-Id` header accompanies every response, and responses use `Cache-Control: no-store`.
+Use HTTPS and `Authorization: Bearer <credential>` on SDK routes. The team token can start an authorization session. The session credential from that response is required to read the session and redeem it once after consent. The consumer credential authorizes delivery, reads and supported writes on its linked primary calendar, and can add another consumer to the same connection. The `X-Request-Id` header accompanies every response, and responses use `Cache-Control: no-store`.
 
 | Method and path | Authorization | Success |
 | --- | --- | --- |
@@ -13,6 +13,7 @@ Use HTTPS and `Authorization: Bearer <credential>` on SDK routes. The team token
 | `POST /v1/connections/{connectionId}/authorize-features` | Bound consumer grant | `201` with the same session fields, including `requestedFeatures`. Supply at least one optional feature. The Google account and primary calendar must match the current connection. Poll the session as usual. |
 | `GET /v1/connect-sessions/{sessionId}` | Matching session credential | `200` with `status` of `pending`, `connected` or `failed`, and `oauth` progress. A connected session includes `connectionId` |
 | `POST /v1/connect-sessions/{sessionId}/consumer` | Matching session credential | `201` with `connectionId`, `consumerId` and `credential`. Empty request body. Only one redemption per completed pairing session. Feature upgrades use the existing consumer. |
+| `POST /v1/connections/{connectionId}/consumers` | Bound consumer grant | `201` with `connectionId`, a new `consumerId` and its `credential`. Empty request body. Pairs another consumer with an active connection without a browser consent, for a second process that needs its own reader. |
 | `GET /v1/google/oauth/callback` | One-time OAuth state and PKCE | `200` browser confirmation after linking. An expired or consumed state is rejected |
 | `POST /v1/google/webhook` | Google channel headers | `204` for well-formed notifications, including duplicates and unmatched channels |
 | `GET /v1/connections/{connectionId}` | Bound consumer grant | `200` with `connectionId`, `status`, `watchedCalendars`, `lastSyncAt`, `lastWebhookAt`, `watchExpiresAt`, `capabilities` and `onboarding` |
@@ -190,6 +191,7 @@ The listener retries its own stream and acknowledgement failures and reports the
 | Check available optional features | `await client.getFeatures()` | `await client.get_features()` |
 | Add optional permissions | `await client.authorizeFeatures(["rooms"])` | `await client.authorize_features(["rooms"])` |
 | Attach to a stored grant | `new CalendarClient(options)` | `CalendarClient(...)` |
+| Pair another consumer without consent | `await client.addConsumer()` returns a `Grant` | `await client.add_consumer()` returns a `Grant` |
 | Subscribe | `client.on(type, handler)` returns an unsubscribe function | Same or `@client.on(type)` |
 | Run the listener | `await client.start()`, `await client.stop()` | Same or `async with client` |
 | List pending invitations | `await client.events.listInvitations(query)` | `await client.events.list_invitations(...)` |
@@ -217,7 +219,7 @@ Python returns frozen dataclasses with snake_case fields: `Room`, `Building`, an
 
 ### Test doubles
 
-Both SDKs ship an in-memory fake service for tests that run without network access. It keeps one connection and consumer, serves every SDK operation from scripted events, rooms and free/busy results, and streams scripted notifications over the same SSE protocol. Each write queues a notification with origin `this_consumer`, as the service does after its next sync. An event list skips stored series. Listing a series' instances returns the stored events whose `recurringEventId` names it, including cancelled ones. RSVP on a series also answers each live instance and queues `event.rsvp_changed` with origin `other` for each instance whose response changed; the series itself gets no notification. Store a cancelled instance with only its snapshot fields, as Google reports it. A test can make the next request of an operation fail with any error code and retry hint, close the stream, expire the consumer's cursor so the client resets it past the pending notifications, inspect acknowledged notification IDs and pending notifications, and pair through `connect()` with simulated consent. Events and notifications use the wire format of the [shared fixtures](fixtures/mvp.json).
+Both SDKs ship an in-memory fake service for tests that run without network access. It keeps one connection and consumer, serves every SDK operation from scripted events, rooms and free/busy results, and streams scripted notifications over the same SSE protocol. Each write queues a notification with origin `this_consumer`, as the service does after its next sync. An event list skips stored series. Listing a series' instances returns the stored events whose `recurringEventId` names it, including cancelled ones. RSVP on a series also answers each live instance and queues `event.rsvp_changed` with origin `other` for each instance whose response changed; the series itself gets no notification. Store a cancelled instance with only its snapshot fields, as Google reports it. A test can make the next request of an operation fail with any error code and retry hint, close the stream, expire the consumer's cursor so the client resets it past the pending notifications, inspect acknowledged notification IDs and pending notifications, and pair through `connect()` with simulated consent. It records consumers added with `addConsumer()` / `add_consumer()` and serves only its own. Events and notifications use the wire format of the [shared fixtures](fixtures/mvp.json).
 
 | Operation | Node.js | Python |
 | --- | --- | --- |
